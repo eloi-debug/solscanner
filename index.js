@@ -1,0 +1,69 @@
+'use strict';
+
+/**
+ * index.js
+ * Entry point. Loads environment, initialises storage,
+ * and starts the polling loop.
+ */
+
+require('dotenv').config();
+
+const { scan }  = require('./scanner');
+const { load, size } = require('./storage');
+const {
+  MIN_LIQUIDITY_USD,
+  MIN_VOLUME_5M,
+  MIN_TX_COUNT_5M,
+  MAX_PAIR_AGE_MINUTES,
+} = require('./filters');
+
+const POLL_INTERVAL_SECONDS = parseInt(process.env.POLL_INTERVAL_SECONDS, 10) || 60;
+
+// ─── Validation ───────────────────────────────────────────────────────────────
+
+function validateEnv() {
+  const warnings = [];
+  if (!process.env.TELEGRAM_BOT_TOKEN) warnings.push('TELEGRAM_BOT_TOKEN is not set');
+  if (!process.env.TELEGRAM_CHAT_ID)   warnings.push('TELEGRAM_CHAT_ID is not set');
+  if (warnings.length) {
+    warnings.forEach((w) => console.warn(`[Config] ⚠️  ${w} — alerts will be skipped`));
+  }
+}
+
+// ─── Start ────────────────────────────────────────────────────────────────────
+
+async function main() {
+  console.log('═══════════════════════════════════════════');
+  console.log('  🚀  Solana Token Scanner');
+  console.log('═══════════════════════════════════════════');
+
+  validateEnv();
+  load(); // Load previously alerted pairs from disk
+
+  console.log(`[Config] Poll interval:    ${POLL_INTERVAL_SECONDS}s`);
+  console.log(`[Config] Max pair age:     ${MAX_PAIR_AGE_MINUTES} min`);
+  console.log(`[Config] Min liquidity:    $${MIN_LIQUIDITY_USD.toLocaleString()}`);
+  console.log(`[Config] Min 5m volume:    $${MIN_VOLUME_5M.toLocaleString()}`);
+  console.log(`[Config] Min 5m tx count:  ${MIN_TX_COUNT_5M}`);
+  console.log(`[Config] Known pairs (DB): ${size()}`);
+  console.log('═══════════════════════════════════════════\n');
+
+  // Run first scan immediately, then on interval.
+  await runSafeScan();
+
+  setInterval(runSafeScan, POLL_INTERVAL_SECONDS * 1000);
+}
+
+async function runSafeScan() {
+  try {
+    await scan();
+  } catch (err) {
+    // Surface unexpected errors without crashing the process.
+    console.error('[Main] ❌ Unhandled error in scan cycle:', err.message);
+  }
+}
+
+main().catch((err) => {
+  console.error('[Main] Fatal startup error:', err);
+  process.exit(1);
+});

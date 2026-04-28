@@ -1,0 +1,14 @@
+{
+  "name": "solana-token-scanner",
+  "version": "1.0.0",
+  "description": "Scan DexScreener for new Solana token pairs, RugCheck filter, and Telegram alerts",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node --watch index.js"
+  },
+  "dependencies": {
+    "axios": "^1.7.2",
+    "dotenv": "^16.4.5"
+  }
+}
