@@ -15,8 +15,8 @@
 
 const axios = require('axios');
 
-const { applyFilters }        = require('./filters');
-const { sendAlert }           = require('./telegram');
+const { applyFilters }            = require('./filters');
+const { sendAlert }               = require('./telegram');
 const { hasAlerted, markAlerted } = require('./storage');
 
 // ─── DexScreener endpoints ───────────────────────────────────────────────────
@@ -24,44 +24,85 @@ const PROFILES_URL = 'https://api.dexscreener.com/token-profiles/latest/v1';
 const PAIRS_URL    = 'https://api.dexscreener.com/latest/dex/tokens';
 
 // ─── Rate-limit safety ───────────────────────────────────────────────────────
-// Small delay between per-token pair requests to respect DexScreener's limits.
-const REQUEST_DELAY_MS = 350;
-// Delay between Telegram sends (avoid hitting bot API rate limits).
+const REQUEST_DELAY_MS  = 350;
 const TELEGRAM_DELAY_MS = 600;
 
-// ─── RugCheck ────────────────────────────────────────────────────────────────
+// ─── Rugscan backend ─────────────────────────────────────────────────────────
+// Start your rugscan server before running this:
+//   cd C:\Users\eloim\Desktop\Trenches\rugscan\backend && python server.py
+const RUGSCAN_URL = process.env.RUGSCAN_URL || 'http://localhost:8000';
 
 /**
- * Placeholder RugCheck function.
- * Replace this with your existing RugCheck logic.
+ * Calls the local rugscan Python backend to score a token.
+ * Extracts score, label, failing check flags, and LP burn data.
  *
- * Expected return shape:
- *   { safe: boolean, score: number|null, flags: string[] }
- *
- * Examples:
- *   { safe: true,  score: 88,   flags: [] }
- *   { safe: false, score: 15,   flags: ['mint authority enabled', 'no LP lock'] }
- *
- * @param {string} tokenAddress - Solana token mint address
- * @returns {Promise<{ safe: boolean, score: number|null, flags: string[] }>}
+ * @param {string} tokenAddress - Solana mint address
+ * @returns {Promise<{
+ *   safe: boolean,
+ *   score: number|null,
+ *   flags: string[],
+ *   lpBurn: { burned_pct: number|null, locked_pct: number|null, locker: string|null } | null
+ * }>}
  */
-async function checkRug(tokenAddress) { // eslint-disable-line no-unused-vars
-  // ──────────────────────────────────────────────────────────────
-  // TODO: Replace with your real RugCheck implementation.
-  // ──────────────────────────────────────────────────────────────
-  return { safe: true, score: null, flags: [] };
+async function checkRug(tokenAddress) {
+  try {
+    const res = await axios.get(`${RUGSCAN_URL}/api/scan/${tokenAddress}`, {
+      timeout: 60_000,
+    });
+
+    const risk = res.data?.risk ?? res.data;
+    if (!risk) {
+      console.warn(`[RugScan] Empty response for ${tokenAddress}`);
+      return { safe: false, score: null, flags: ['rugscan returned empty response'], lpBurn: null };
+    }
+
+    const score  = risk.score  ?? null;  // 0–100
+    const label  = risk.label  ?? '';    // 'Good' | 'Warning' | 'Danger'
+    const checks = risk.checks ?? [];
+
+    // Collect human-readable labels for any failing checks
+    const flags = checks
+      .filter((c) => c.status === 'fail')
+      .map((c) => c.label);
+
+    // Extract LP burn check if present
+    const lpCheck = checks.find((c) => c.id === 'lp_burn') ?? null;
+    const lpBurn  = lpCheck
+      ? {
+          burned_pct: lpCheck.burned_pct  ?? null,
+          locked_pct: lpCheck.locked_pct  ?? null,
+          locker:     lpCheck.locker      ?? null,
+        }
+      : null;
+
+    // 'Danger' = score < 50 in rugscan logic
+    const safe = label !== 'Danger' && score !== null && score >= 50;
+
+    console.log(
+      `[RugScan] ${tokenAddress.slice(0, 8)}… | ` +
+      `Score: ${score ?? 'N/A'} | Label: ${label || 'N/A'}` +
+      (flags.length  ? ` | Flags: ${flags.join(', ')}` : '') +
+      (lpBurn?.burned_pct != null ? ` | LP Burned: ${lpBurn.burned_pct}%` : '')
+    );
+
+    return { safe, score, flags, lpBurn };
+
+  } catch (err) {
+    // Rugscan unreachable — fail closed (block alert, don't skip silently)
+    console.warn(`[RugScan] ❌ Could not reach rugscan for ${tokenAddress}: ${err.message}`);
+    return { safe: false, score: null, flags: ['rugscan unreachable'], lpBurn: null };
+  }
 }
 
 // ─── DexScreener helpers ─────────────────────────────────────────────────────
 
 /**
  * Fetch the latest token profiles from DexScreener.
- * Returns an array of profile objects (each has chainId + tokenAddress).
  * @returns {Promise<object[]>}
  */
 async function fetchLatestProfiles() {
   try {
-    const res = await axios.get(PROFILES_URL, { timeout: 12_000 });
+    const res  = await axios.get(PROFILES_URL, { timeout: 12_000 });
     const data = res.data;
     return Array.isArray(data) ? data : [];
   } catch (err) {
@@ -80,7 +121,6 @@ async function fetchPairsForToken(tokenAddress) {
     const res = await axios.get(`${PAIRS_URL}/${tokenAddress}`, { timeout: 12_000 });
     return res.data?.pairs ?? [];
   } catch (err) {
-    // 429 / 5xx surface here — log and return empty so the loop continues.
     const status = err.response?.status ?? 'ERR';
     console.warn(`[Scanner] (${status}) Could not fetch pairs for ${tokenAddress}: ${err.message}`);
     return [];
@@ -105,17 +145,17 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function scan() {
   console.log(`\n[Scanner] 🔍 Scan started — ${new Date().toISOString()}`);
 
-  const profiles      = await fetchLatestProfiles();
+  const profiles       = await fetchLatestProfiles();
   const solanaProfiles = profiles.filter((p) => p.chainId === 'solana');
 
   console.log(
     `[Scanner] Profiles fetched: ${profiles.length} total, ${solanaProfiles.length} on Solana.`
   );
 
-  let alertCount   = 0;
-  let skippedSeen  = 0;
+  let alertCount    = 0;
+  let skippedSeen   = 0;
   let skippedFilter = 0;
-  let skippedRug   = 0;
+  let skippedRug    = 0;
 
   for (const profile of solanaProfiles) {
     const tokenAddress = profile.tokenAddress;
@@ -129,19 +169,19 @@ async function scan() {
       const pairAddress = pair.pairAddress;
       if (!pairAddress) continue;
 
-      // ── Already alerted? ─────────────────────────────────────
+      // ── Already alerted? ───────────────────────────────────────
       if (hasAlerted(pairAddress)) {
         skippedSeen++;
         continue;
       }
 
-      // ── Filter ───────────────────────────────────────────────
+      // ── Filter ─────────────────────────────────────────────────
       if (!applyFilters(pair)) {
         skippedFilter++;
         continue;
       }
 
-      // ── RugCheck ─────────────────────────────────────────────
+      // ── RugCheck ───────────────────────────────────────────────
       const rug = await checkRug(tokenAddress);
 
       if (!rug.safe) {
@@ -149,14 +189,13 @@ async function scan() {
           `[Scanner] 🚩 RugCheck failed — ${pair.baseToken?.symbol ?? tokenAddress}` +
           (rug.flags.length ? ` [${rug.flags.join(', ')}]` : '')
         );
-        // Mark as seen so we don't re-evaluate this pair next cycle.
         markAlerted(pairAddress);
         skippedRug++;
         continue;
       }
 
-      // ── Alert ─────────────────────────────────────────────────
-      await sendAlert(pair);
+      // ── Alert ──────────────────────────────────────────────────
+      await sendAlert(pair, rug.score, rug.lpBurn);
       markAlerted(pairAddress);
       alertCount++;
 
