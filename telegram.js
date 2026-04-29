@@ -10,12 +10,11 @@ const axios = require('axios');
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const CHAT_ID   = process.env.TELEGRAM_CHAT_ID;
 
+// ─── Formatting helpers ─────────────────────────────────────────────────
+
 /**
  * Format a number with commas and fixed decimal places.
  * Returns 'N/A' when the value is null or undefined.
- * @param {number|null|undefined} value
- * @param {number} decimals
- * @returns {string}
  */
 function fmt(value, decimals = 2) {
   if (value === undefined || value === null || isNaN(Number(value))) return 'N/A';
@@ -26,17 +25,78 @@ function fmt(value, decimals = 2) {
 }
 
 /**
- * Build the Telegram message text for a pair.
- * @param {object}      pair    - DexScreener pair object
+ * Status emoji for a rugscan check status.
+ * pass → ✅  warn → ⚠️  fail → ❌  unknown → ❓
+ */
+function statusEmoji(status) {
+  switch (status) {
+    case 'pass':    return '✅';
+    case 'warn':    return '⚠️';
+    case 'fail':    return '❌';
+    default:        return '❓';
+  }
+}
+
+/**
+ * Icon for each check id to make the list scannable at a glance.
+ */
+function checkIcon(id) {
+  const icons = {
+    mint_authority:     '🎭',
+    freeze_authority:   '🧊',
+    metadata_immutable: '📌',
+    top_holders:        '👥',
+    liquidity:          '💧',
+    lp_burn:            '🔥',
+    deployer_rep:       '🔎',
+  };
+  return icons[id] || '🔹';
+}
+
+/**
+ * Build one line per rugscan check.
+ * Format: <icon> <status emoji> <label> — <detail>
+ */
+function buildChecksSection(checks) {
+  if (!checks || checks.length === 0) return '';
+
+  const lines = checks.map((c) => {
+    const icon   = checkIcon(c.id);
+    const emoji  = statusEmoji(c.status);
+    const label  = c.label || c.id;
+    const detail = c.detail ? ` — _${c.detail}_` : '';
+
+    // For LP burn specifically, append the percentage breakdown
+    let lpExtra = '';
+    if (c.id === 'lp_burn' && c.burned_pct != null) {
+      const parts = [];
+      parts.push(`🔥 ${fmt(c.burned_pct, 1)}% burned`);
+      if (c.locked_pct) parts.push(`🔒 ${fmt(c.locked_pct, 1)}% locked${c.locker ? ` (${c.locker})` : ''}`);
+      if (c.unlocked_pct) parts.push(`⚠️ ${fmt(c.unlocked_pct, 1)}% unlocked`);
+      lpExtra = `\n    ${parts.join(' | ')}`;
+    }
+
+    return `${icon} ${emoji} *${label}*${detail}${lpExtra}`;
+  });
+
+  return `\n\n*🛡️ RugScan Checks*\n${lines.join('\n')}`;
+}
+
+// ─── Message builder ───────────────────────────────────────────────────────
+
+/**
+ * Build the Telegram message for a pair.
+ * @param {object}      pair     - DexScreener pair object
  * @param {number|null} rugScore - 0–100 score from rugscan (null if unavailable)
- * @param {{ burned_pct: number|null, locked_pct: number|null, locker: string|null } | null} lpBurn
+ * @param {object[]|null} checks - Full checks array from rugscan response
+ * @param {string|null}  rugLabel - 'Good' | 'Warning' | 'Danger'
  * @returns {string}
  */
-function buildMessage(pair, rugScore = null, lpBurn = null) {
-  const base       = pair.baseToken  || {};
-  const liquidity  = pair.liquidity  || {};
-  const volume     = pair.volume     || {};
-  const txns5m     = pair.txns?.m5   || {};
+function buildMessage(pair, rugScore = null, checks = null, rugLabel = null) {
+  const base      = pair.baseToken  || {};
+  const liquidity = pair.liquidity  || {};
+  const volume    = pair.volume     || {};
+  const txns5m    = pair.txns?.m5   || {};
 
   const name         = base.name    || 'Unknown';
   const symbol       = base.symbol  || '?';
@@ -44,13 +104,11 @@ function buildMessage(pair, rugScore = null, lpBurn = null) {
   const tokenAddress = base.address     || 'N/A';
 
   const liqUsd = `$${fmt(liquidity.usd)}`;
-
-  const mcap = pair.marketCap
+  const mcap   = pair.marketCap
     ? `$${fmt(pair.marketCap)}`
     : pair.fdv
     ? `$${fmt(pair.fdv)} *(FDV)*`
     : 'N/A';
-
   const vol5m  = `$${fmt(volume.m5)}`;
   const buys   = txns5m.buys  ?? 'N/A';
   const sells  = txns5m.sells ?? 'N/A';
@@ -59,23 +117,14 @@ function buildMessage(pair, rugScore = null, lpBurn = null) {
   const safeName   = name.replace(/[_*[\]()~`>#+\-=|{}.!]/g, '\\$&');
   const safeSymbol = symbol.replace(/[_*[\]()~`>#+\-=|{}.!]/g, '\\$&');
 
-  // ── RugScan score line ────────────────────────────────────────
-  const rugLine = rugScore !== null
-    ? `\n🛡️ RugScan Score: *${rugScore}/100*`
+  // ── RugScan score line
+  const labelEmoji = rugLabel === 'Good' ? '🟢' : rugLabel === 'Warning' ? '🟡' : rugLabel === 'Danger' ? '🔴' : '';
+  const rugScoreLine = rugScore !== null
+    ? `\n\n🛡️ *RugScan Score: ${rugScore}/100* ${labelEmoji}`
     : '';
 
-  // ── LP Burn line ──────────────────────────────────────────────
-  let lpLine = '';
-  if (lpBurn) {
-    if (lpBurn.burned_pct !== null) {
-      const burnedStr = `🔥 ${fmt(lpBurn.burned_pct, 1)}% burned`;
-      const lockedStr = lpBurn.locked_pct ? ` | 🔒 ${fmt(lpBurn.locked_pct, 1)}% locked` : '';
-      const lockerStr = lpBurn.locker     ? ` (${lpBurn.locker})`                         : '';
-      lpLine = `\n${burnedStr}${lockedStr}${lockerStr}`;
-    } else {
-      lpLine = `\n⚠️ LP burn unverified`;
-    }
-  }
+  // ── Checks breakdown
+  const checksSection = buildChecksSection(checks);
 
   return (
     `🚀 *New Solana Token Detected*\n\n` +
@@ -86,26 +135,29 @@ function buildMessage(pair, rugScore = null, lpBurn = null) {
     `📈 Market Cap / FDV:  *${mcap}*\n` +
     `⚡ 5m Volume:          *${vol5m}*\n` +
     `🔁 Buys / Sells (5m): *${buys} / ${sells}*` +
-    rugLine +
-    lpLine +
+    rugScoreLine +
+    checksSection +
     `\n\n🔗 [View on DexScreener](${dexUrl})`
   );
 }
+
+// ─── Send ─────────────────────────────────────────────────────────────────────
 
 /**
  * Send a formatted Telegram alert for a pair.
  * @param {object}      pair     - DexScreener pair object
  * @param {number|null} rugScore - 0–100 score from rugscan
- * @param {{ burned_pct: number|null, locked_pct: number|null, locker: string|null } | null} lpBurn
+ * @param {object[]|null} checks - Full checks array from rugscan response
+ * @param {string|null}  rugLabel
  * @returns {Promise<void>}
  */
-async function sendAlert(pair, rugScore = null, lpBurn = null) {
+async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null) {
   if (!BOT_TOKEN || !CHAT_ID) {
     console.warn('[Telegram] ⚠️  BOT_TOKEN or CHAT_ID not set — alert skipped.');
     return;
   }
 
-  const text = buildMessage(pair, rugScore, lpBurn);
+  const text = buildMessage(pair, rugScore, checks, rugLabel);
   const url  = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
 
   try {
@@ -115,9 +167,7 @@ async function sendAlert(pair, rugScore = null, lpBurn = null) {
       parse_mode:               'Markdown',
       disable_web_page_preview: false,
     });
-    console.log(
-      `[Telegram] ✅ Alert sent — ${pair.baseToken?.symbol ?? '?'} | ${pair.pairAddress}`
-    );
+    console.log(`[Telegram] ✅ Alert sent — ${pair.baseToken?.symbol ?? '?'} | ${pair.pairAddress}`);
   } catch (err) {
     const desc = err.response?.data?.description ?? err.message;
     console.error(`[Telegram] ❌ Failed to send alert: ${desc}`);
