@@ -39,19 +39,22 @@ const RUGSCAN_URL = process.env.RUGSCAN_URL || 'http://localhost:8000';
  */
 async function checkRug(tokenAddress) {
   try {
-    const res = await axios.get(`${RUGSCAN_URL}/api/scan/${tokenAddress}`, {
-      timeout: 60_000,
-    });
+    const res = await axios.post(
+      `${RUGSCAN_URL}/api/scan/bundles`,
+      { mint_address: tokenAddress },
+      { timeout: 90_000 }
+    );
 
     const risk = res.data?.risk ?? res.data;
     if (!risk) {
       console.warn(`[RugScan] Empty response for ${tokenAddress}`);
-      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [] };
+      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null };
     }
 
     const score  = risk.score  ?? null;   // 0–100
     const label  = risk.label  ?? null;   // 'Good' | 'Warning' | 'Danger'
     const checks = risk.checks ?? [];     // full check objects
+    const bundles = res.data?.bundles ?? null;
 
     // Human-readable flags for any failing checks
     const flags = checks
@@ -73,11 +76,11 @@ async function checkRug(tokenAddress) {
       (lpSummary     ? ` | ${lpSummary}` : '')
     );
 
-    return { safe, score, label, flags, checks };
+    return { safe, score, label, flags, checks, bundles };
 
   } catch (err) {
     console.warn(`[RugScan] ❌ Could not reach rugscan for ${tokenAddress}: ${err.message}`);
-    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [] };
+    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null };
   }
 }
 
@@ -150,7 +153,7 @@ async function scan() {
       }
 
       // Pass score, full checks array, and label to the alert
-      await sendAlert(pair, rug.score, rug.checks, rug.label);
+      await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles);
       markAlerted(pairAddress);
       alertCount++;
 
