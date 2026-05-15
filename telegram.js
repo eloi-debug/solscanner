@@ -25,6 +25,24 @@ function fmt(value, decimals = 2) {
 }
 
 /**
+ * Escape special characters for Telegram legacy Markdown parse mode.
+ * Legacy Markdown treats _ * ` [ as entity delimiters; backslash-escape them
+ * so that user-derived strings (enum values, detail text, labels) don't break
+ * message parsing with "can't parse entities" errors.
+ */
+function escapeMd(s) {
+  return String(s ?? '').replace(/([_*\[\]\\`])/g, '\\$1');
+}
+
+/**
+ * Humanize an enum-like value (e.g. TEMPORAL_ONLY → "TEMPORAL ONLY") so it can
+ * be wrapped in Markdown italic/bold safely.
+ */
+function humanizeEnum(s) {
+  return String(s ?? '').replace(/_/g, ' ');
+}
+
+/**
  * Status emoji for a rugscan check status.
  * pass → ✅  warn → ⚠️  fail → ❌  unknown → ❓
  */
@@ -65,8 +83,8 @@ function buildChecksSection(checks) {
   const lines = checks.map((c) => {
     const icon   = checkIcon(c.id);
     const emoji  = statusEmoji(c.status);
-    const label  = c.label || c.id;
-    const detail = c.detail ? ` — _${c.detail}_` : '';
+    const label  = escapeMd(c.label || c.id);
+    const detail = c.detail ? ` — _${escapeMd(c.detail)}_` : '';
 
     // For LP burn specifically, append the percentage breakdown
     let lpExtra = '';
@@ -115,13 +133,16 @@ function buildBundleSection(bundles) {
   const avg    = fmt(bundles.avg_bri, 0);
 
   const top = (bundles.clusters || [])[0];
+  const topType = top ? humanizeEnum(top.type) : '';
   const topLine = top
-    ? `\n └─ Top: ${tierEmoji(top.tier)} *${fmt(top.bri, 0)}% BRI* · ${top.wallet_count ?? top.wallets?.length ?? '?'} wallets · _${top.type}_`
+    ? `\n └─ Top: ${tierEmoji(top.tier)} *${fmt(top.bri, 0)}% BRI* · ${top.wallet_count ?? top.wallets?.length ?? '?'} wallets · _${escapeMd(topType)}_`
     : '';
+
+  const statusText = humanizeEnum(status);
 
   return (
     `\n\n🧬 *Bundle Analysis (BRI)*\n` +
-    ` ├─ Status: ${emoji} *${status.replace(/_/g, ' ')}*\n` +
+    ` ├─ Status: ${emoji} *${escapeMd(statusText)}*\n` +
     ` ├─ Risky Supply: *${risky}%*\n` +
     ` ├─ Clusters: *${total}* (${high} HIGH)\n` +
     ` ├─ Avg BRI: *${avg}%*` +
@@ -219,6 +240,26 @@ async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, 
     console.log(`[Telegram] ✅ Alert sent — ${pair.baseToken?.symbol ?? '?'} | ${pair.pairAddress}`);
   } catch (err) {
     const desc = err.response?.data?.description ?? err.message;
+
+    // If Telegram rejected the message due to a Markdown parse error,
+    // retry once as plain text so the alert still gets through.
+    if (typeof desc === 'string' && /can't parse entities/i.test(desc)) {
+      console.warn(`[Telegram] ⚠️  Markdown parse failed (${desc}). Retrying as plain text…`);
+      try {
+        await axios.post(url, {
+          chat_id:                  CHAT_ID,
+          text,
+          disable_web_page_preview: false,
+        });
+        console.log(`[Telegram] ✅ Alert sent (plain text fallback) — ${pair.baseToken?.symbol ?? '?'} | ${pair.pairAddress}`);
+        return;
+      } catch (retryErr) {
+        const retryDesc = retryErr.response?.data?.description ?? retryErr.message;
+        console.error(`[Telegram] ❌ Plain-text retry also failed: ${retryDesc}`);
+        return;
+      }
+    }
+
     console.error(`[Telegram] ❌ Failed to send alert: ${desc}`);
   }
 }
