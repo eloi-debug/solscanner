@@ -82,6 +82,51 @@ function buildChecksSection(checks) {
   return `\n\n*🛡️ RugScan Checks*\n${lines.join('\n')}`;
 }
 
+/**
+ * Build the BRI (Bundle Risk Index) section for the Telegram alert.
+ * Accepts the `bundles` object from /api/bundles/{mint}.
+ */
+function buildBundleSection(bundles) {
+  if (!bundles || !bundles.total_clusters) return '';
+
+  const statusEmoji = {
+    HYBRID_STRONG: '⚡',
+    HYBRID_WEAK:   '🔄',
+    TEMPORAL_ONLY: '⏱️',
+    FUNDING_ONLY:  '💰',
+    COORDINATION_LOW_IMPACT: '🟢',
+    UNCOORDINATED: '✅',
+  };
+
+  const tierEmoji = (tier) => ({
+    VERY_HIGH: '🔴',
+    HIGH:      '🟠',
+    MEDIUM:    '🟡',
+    LOW:       '🟢',
+  }[tier] || '⚪');
+
+  const status = bundles.status || 'UNCOORDINATED';
+  const emoji  = statusEmoji[status] || '🧬';
+  const risky  = fmt(bundles.risky_supply_pct, 2);
+  const total  = bundles.total_clusters ?? 0;
+  const high   = bundles.high_clusters ?? 0;
+  const avg    = fmt(bundles.avg_bri, 0);
+
+  const top = (bundles.clusters || [])[0];
+  const topLine = top
+    ? `\n └─ Top: ${tierEmoji(top.tier)} *${fmt(top.bri, 0)}% BRI* · ${top.wallet_count ?? top.wallets?.length ?? '?'} wallets · _${top.type}_`
+    : '';
+
+  return (
+    `\n\n🧬 *Bundle Analysis (BRI)*\n` +
+    ` ├─ Status: ${emoji} *${status.replace(/_/g, ' ')}*\n` +
+    ` ├─ Risky Supply: *${risky}%*\n` +
+    ` ├─ Clusters: *${total}* (${high} HIGH)\n` +
+    ` ├─ Avg BRI: *${avg}%*` +
+    topLine
+  );
+}
+
 // ─── Message builder ───────────────────────────────────────────────────────
 
 /**
@@ -92,7 +137,7 @@ function buildChecksSection(checks) {
  * @param {string|null}  rugLabel - 'Good' | 'Warning' | 'Danger'
  * @returns {string}
  */
-function buildMessage(pair, rugScore = null, checks = null, rugLabel = null) {
+function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null) {
   const base      = pair.baseToken  || {};
   const liquidity = pair.liquidity  || {};
   const volume    = pair.volume     || {};
@@ -125,6 +170,7 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null) {
 
   // ── Checks breakdown
   const checksSection = buildChecksSection(checks);
+  const bundleSection = buildBundleSection(bundles);
 
   return (
     `🚀 *New Solana Token Detected*\n\n` +
@@ -137,6 +183,7 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null) {
     `🔁 Buys / Sells (5m): *${buys} / ${sells}*` +
     rugScoreLine +
     checksSection +
+    bundleSection +
     `\n\n🔗 [View on DexScreener](${dexUrl})`
   );
 }
@@ -151,13 +198,13 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null) {
  * @param {string|null}  rugLabel
  * @returns {Promise<void>}
  */
-async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null) {
+async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null) {
   if (!BOT_TOKEN || !CHAT_ID) {
     console.warn('[Telegram] ⚠️  BOT_TOKEN or CHAT_ID not set — alert skipped.');
     return;
   }
 
-  const text = buildMessage(pair, rugScore, checks, rugLabel);
+  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles);
   const url  = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
 
   try {
