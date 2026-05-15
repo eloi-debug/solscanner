@@ -42,13 +42,15 @@ function statusEmoji(status) {
  */
 function checkIcon(id) {
   const icons = {
-    mint_authority:     '🎭',
-    freeze_authority:   '🧊',
-    metadata_immutable: '📌',
-    top_holders:        '👥',
-    liquidity:          '💧',
-    lp_burn:            '🔥',
-    deployer_rep:       '🔎',
+    mint_authority:      '🎭',
+    freeze_authority:    '🧊',
+    metadata_immutable:  '📌',
+    top_holders:         '👥',
+    liquidity:           '💧',
+    lp_burn:             '🔥',
+    deployer_rep:        '🔎',
+    honeypot:            '🍯',
+    bundle_coordination: '🧬',
   };
   return icons[id] || '🔹';
 }
