@@ -68,9 +68,41 @@ function checkIcon(id) {
     lp_burn:             '🔥',
     deployer_rep:        '🔎',
     honeypot:            '🍯',
+    volume_authenticity: '🤖',
     bundle_coordination: '🧬',
   };
   return icons[id] || '🔹';
+}
+
+/**
+ * Map a volume-authenticity payload into a synthetic "check" row that drops
+ * cleanly into the existing 1-line-per-check format. The detail string is
+ * tailored to read like the other rows (concise, action-oriented).
+ *
+ * Returns null when the payload is missing or unavailable so we can omit
+ * the row entirely — same convention used elsewhere.
+ */
+function volumeAuthenticityCheckRow(va) {
+  if (!va || va.ok !== true || va.score == null) return null;
+  const band = va.band || 'unknown';
+  const status =
+    band === 'organic'      ? 'pass' :
+    band === 'suspicious'   ? 'warn' :
+    band === 'likely_wash'  ? 'fail' : 'unknown';
+  const score      = Math.round(Number(va.score));
+  const confidence = va.confidence === 'high' ? 'High Confidence'
+                   : va.confidence === 'low'  ? 'Low Confidence'
+                   : 'Unavailable';
+  const inspected  = va.sample?.swaps_inspected ?? 0;
+  const signers    = va.sample?.unique_signers ?? 0;
+  const detail =
+    `${score}/100: ${confidence}, ${inspected} swaps, ${signers} unique signers`;
+  return {
+    id: 'volume_authenticity',
+    label: 'Volume Authenticity',
+    status,
+    detail,
+  };
 }
 
 /**
@@ -100,6 +132,73 @@ function buildChecksSection(checks) {
   });
 
   return `\n\n*🛡️ RugScan Checks*\n${lines.join('\n')}`;
+}
+
+/**
+ * Build the standalone "Vol. Authenticity Analysis" section that mirrors
+ * the BRI block: a status header followed by one line per sub-score.
+ *
+ * Layout matches the user-supplied sample exactly:
+ *   🤖 *Vol. Authenticity Analysis*
+ *    ├─ Status: 🟡 *SUSPICIOUS*
+ *    ├─ Tx-size dispersion: 26
+ *    ├─ Wallet concentration: 0
+ *    ├─ Buy/sell symmetry: 94
+ *    ├─ Volume / liquidity: 69
+ *    └─ Time clustering: 80
+ *
+ * Skipped sub-scores render as `n/a` so the structure stays stable.
+ */
+function buildVolumeAuthenticitySection(va) {
+  if (!va || va.ok !== true || va.score == null) return '';
+
+  const band = va.band || 'unknown';
+  const bandEmoji =
+    band === 'organic'     ? '🟢' :
+    band === 'suspicious'  ? '🟡' :
+    band === 'likely_wash' ? '🔴' : '⚪';
+  const bandText =
+    band === 'organic'     ? 'ORGANIC' :
+    band === 'suspicious'  ? 'SUSPICIOUS' :
+    band === 'likely_wash' ? 'LIKELY WASH' : 'UNAVAILABLE';
+
+  // Pretty labels for each sub-score — must match the backend keys exactly.
+  const SUB_LABEL = {
+    tx_size_dispersion:     'Tx-size dispersion',
+    wallet_concentration:   'Wallet concentration',
+    buy_sell_symmetry:      'Buy/sell symmetry',
+    volume_liquidity_ratio: 'Volume / liquidity',
+    time_clustering:        'Time clustering',
+  };
+  // Display order matches the user-supplied sample.
+  const ORDER = [
+    'tx_size_dispersion',
+    'wallet_concentration',
+    'buy_sell_symmetry',
+    'volume_liquidity_ratio',
+    'time_clustering',
+  ];
+
+  const subMap = {};
+  for (const s of va.sub_scores || []) subMap[s.name] = s;
+
+  const subLines = ORDER.map((key, i) => {
+    const branch = i === ORDER.length - 1 ? '└─' : '├─';
+    const sub = subMap[key];
+    const label = SUB_LABEL[key] || key;
+    if (!sub || sub.skipped || sub.score == null) {
+      return ` ${branch} ${label}: *n/a*`;
+    }
+    return ` ${branch} ${label}: *${Math.round(Number(sub.score))}*`;
+  });
+
+  const headerStatus = ` ├─ Status: ${bandEmoji} *${bandText}*`;
+
+  return (
+    `\n\n🤖 *Vol. Authenticity Analysis*\n` +
+    `${headerStatus}\n` +
+    `${subLines.join('\n')}`
+  );
 }
 
 /**
@@ -160,7 +259,7 @@ function buildBundleSection(bundles) {
  * @param {string|null}  rugLabel - 'Good' | 'Warning' | 'Danger'
  * @returns {string}
  */
-function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null) {
+function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null) {
   const base      = pair.baseToken  || {};
   const liquidity = pair.liquidity  || {};
   const volume    = pair.volume     || {};
@@ -178,6 +277,13 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
     ? `$${fmt(pair.fdv)} *(FDV)*`
     : 'N/A';
   const vol5m  = `$${fmt(volume.m5)}`;
+  // 24h volume is rendered as a continuation branch under the 5m line.
+  // Render only when DexScreener actually provides h24 to keep the layout
+  // tidy on brand-new pairs.
+  const vol24Line =
+    (volume?.h24 != null && !isNaN(Number(volume.h24)))
+      ? `\n   └─ 24 hr Volume:   *$${fmt(volume.h24)}*`
+      : '';
   const buys   = txns5m.buys  ?? 'N/A';
   const sells  = txns5m.sells ?? 'N/A';
   const dexUrl = `https://dexscreener.com/solana/${pairAddress}`;
@@ -191,8 +297,20 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
     ? `\n\n🛡️ *RugScan Score: ${rugScore}/100* ${labelEmoji}`
     : '';
 
-  // ── Checks breakdown
-  const checksSection = buildChecksSection(checks);
+  // ── Checks breakdown. Inject volume-authenticity as a synthetic check row
+  // before the bundle row so the order matches the user-supplied sample
+  // (… honeypot → volume_authenticity → bundle_coordination).
+  let mergedChecks = checks;
+  const vaCheckRow = volumeAuthenticityCheckRow(volumeAuthenticity);
+  if (vaCheckRow && Array.isArray(checks)) {
+    const idx = checks.findIndex((c) => c.id === 'bundle_coordination');
+    mergedChecks = idx >= 0
+      ? [...checks.slice(0, idx), vaCheckRow, ...checks.slice(idx)]
+      : [...checks, vaCheckRow];
+  }
+
+  const checksSection = buildChecksSection(mergedChecks);
+  const volumeAuthSection = buildVolumeAuthenticitySection(volumeAuthenticity);
   const bundleSection = buildBundleSection(bundles);
 
   return (
@@ -202,10 +320,12 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
     `🔑 Token:  \`${tokenAddress}\`\n\n` +
     `💧 Liquidity:         *${liqUsd}*\n` +
     `📈 Market Cap / FDV:  *${mcap}*\n` +
-    `⚡ 5m Volume:          *${vol5m}*\n` +
-    `🔁 Buys / Sells (5m): *${buys} / ${sells}*` +
+    `⚡ 5m Volume:          *${vol5m}*` +
+    vol24Line +
+    `\n🔁 Buys / Sells (5m): *${buys} / ${sells}*` +
     rugScoreLine +
     checksSection +
+    volumeAuthSection +
     bundleSection +
     `\n\n🔗 [View on DexScreener](${dexUrl})`
   );
@@ -221,13 +341,13 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
  * @param {string|null}  rugLabel
  * @returns {Promise<void>}
  */
-async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null) {
+async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null) {
   if (!BOT_TOKEN || !CHAT_ID) {
     console.warn('[Telegram] ⚠️  BOT_TOKEN or CHAT_ID not set — alert skipped.');
     return;
   }
 
-  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles);
+  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles, volumeAuthenticity);
   const url  = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
 
   try {

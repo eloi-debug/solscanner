@@ -48,13 +48,16 @@ async function checkRug(tokenAddress) {
     const risk = res.data?.risk ?? res.data;
     if (!risk) {
       console.warn(`[RugScan] Empty response for ${tokenAddress}`);
-      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null };
+      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null, volumeAuthenticity: null };
     }
 
     const score  = risk.score  ?? null;   // 0–100
     const label  = risk.label  ?? null;   // 'Good' | 'Warning' | 'Danger'
     const checks = risk.checks ?? [];     // full check objects
     const bundles = res.data?.bundles ?? null;
+    // F3 PR-A: 0–100 wash-trade score + per-sub-score breakdown.
+    // null when rugscan is older or volume_authenticity could not be computed.
+    const volumeAuthenticity = res.data?.volume_authenticity ?? null;
 
     // Human-readable flags for any failing checks
     const flags = checks
@@ -76,11 +79,11 @@ async function checkRug(tokenAddress) {
       (lpSummary     ? ` | ${lpSummary}` : '')
     );
 
-    return { safe, score, label, flags, checks, bundles };
+    return { safe, score, label, flags, checks, bundles, volumeAuthenticity };
 
   } catch (err) {
     console.warn(`[RugScan] ❌ Could not reach rugscan for ${tokenAddress}: ${err.message}`);
-    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null };
+    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null, volumeAuthenticity: null };
   }
 }
 
@@ -153,7 +156,7 @@ async function scan() {
       }
 
       // Pass score, full checks array, and label to the alert
-      await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles);
+      await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity);
       markAlerted(pairAddress);
       alertCount++;
 
