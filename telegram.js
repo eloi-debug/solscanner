@@ -182,6 +182,12 @@ function buildVolumeAuthenticitySection(va) {
   const subMap = {};
   for (const s of va.sub_scores || []) subMap[s.name] = s;
 
+  // Per-sub-score band emoji trailing the value, for fast digestion:
+  //   0–30   organic       → 🍀
+  //   31–69  suspicious    → 🍋
+  //   70–100 likely wash   → 🚩
+  const subBandEmoji = (n) => (n <= 30 ? '🍀' : n <= 69 ? '🍋' : '🚩');
+
   const subLines = ORDER.map((key, i) => {
     const branch = i === ORDER.length - 1 ? '└─' : '├─';
     const sub = subMap[key];
@@ -189,7 +195,8 @@ function buildVolumeAuthenticitySection(va) {
     if (!sub || sub.skipped || sub.score == null) {
       return ` ${branch} ${label}: *n/a*`;
     }
-    return ` ${branch} ${label}: *${Math.round(Number(sub.score))}*`;
+    const n = Math.round(Number(sub.score));
+    return ` ${branch} ${label}: *${n}* ${subBandEmoji(n)}`;
   });
 
   const headerStatus = ` ├─ Status: ${bandEmoji} *${bandText}*`;
