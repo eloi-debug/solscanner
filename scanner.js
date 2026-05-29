@@ -49,7 +49,7 @@ async function checkRug(tokenAddress) {
     const risk = res.data?.risk ?? res.data;
     if (!risk) {
       console.warn(`[RugScan] Empty response for ${tokenAddress}`);
-      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null, volumeAuthenticity: null };
+      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null, volumeAuthenticity: null, riskModifiers: {} };
     }
 
     const score  = risk.score  ?? null;   // 0–100
@@ -59,6 +59,11 @@ async function checkRug(tokenAddress) {
     // F3 PR-A: 0–100 wash-trade score + per-sub-score breakdown.
     // null when rugscan is older or volume_authenticity could not be computed.
     const volumeAuthenticity = res.data?.volume_authenticity ?? null;
+    // F1 BCVS + future F2/F4 risk modifiers. Object keyed by modifier name
+    // (e.g. { bcvs: {...} }). Always an object — empty when rugscan is older
+    // or every modifier is disabled. Safe to ignore on the alert path; only
+    // used to enrich the Telegram message.
+    const riskModifiers = res.data?.risk_modifiers ?? risk.risk_modifiers ?? {};
 
     // Human-readable flags for any failing checks
     const flags = checks
@@ -80,11 +85,11 @@ async function checkRug(tokenAddress) {
       (lpSummary     ? ` | ${lpSummary}` : '')
     );
 
-    return { safe, score, label, flags, checks, bundles, volumeAuthenticity };
+    return { safe, score, label, flags, checks, bundles, volumeAuthenticity, riskModifiers };
 
   } catch (err) {
     console.warn(`[RugScan] ❌ Could not reach rugscan for ${tokenAddress}: ${err.message}`);
-    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null, volumeAuthenticity: null };
+    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null, volumeAuthenticity: null, riskModifiers: {} };
   }
 }
 
@@ -164,8 +169,10 @@ async function scan() {
         honeypotStatus: honeypotCheck ? honeypotCheck.status : null,
       });
 
-      // Pass score, full checks array, and label to the alert
-      await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity);
+      // Pass score, full checks array, label, and any risk-modifier payloads
+      // (e.g. BCVS) to the alert. riskModifiers may be empty — telegram.js
+      // only renders modifier lines for keys that are present and enabled.
+      await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity, rug.riskModifiers);
       markAlerted(pairAddress);
       alertCount++;
 

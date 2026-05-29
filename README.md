@@ -176,6 +176,25 @@ Volume Authenticity row shows the band emoji + sub-score breakdown:
 The "low / high" sub-score numbers come straight from the rugscan
 `volume_authenticity.sub_scores[].score` field. **Lower is more organic.**
 
+### Risk modifiers — Bonding Curve Velocity (F1 BCVS)
+
+When rugscan has `BCVS_ENABLED=true` AND the token is a Pump.fun bonding-curve
+mint, the alert appends a `⚡ Bonding Curve Velocity` block:
+
+```
+⚡ *Bonding Curve Velocity*
+ ├─ Status: 🟢/🟡/🔴 *PASS/WARN/FAIL*
+ ├─ Time to graduation: *Xm Ys*
+ ├─ Buy steps:          *N*
+ └─ Score penalty: *-15*
+```
+
+When rugscan returns BCVS as `enabled=false` or `skipped_reason=not_pumpfun`
+(i.e. the token isn't a Pump.fun mint), this block is **completely
+suppressed** — no spam, no "N/A" rows. Solscanner is forward-compatible: any
+future modifier (CEBER, MSIS, …) rides on the same `risk_modifiers` envelope
+but needs its own renderer in `telegram.js`.
+
 ---
 
 ## Common tasks (cookbook)
