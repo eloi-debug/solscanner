@@ -6,6 +6,8 @@
  * Thresholds are read from environment variables with sensible defaults.
  */
 
+const { checkCopycat } = require('./copycat');
+
 const MIN_LIQUIDITY_USD    = parseFloat(process.env.MIN_LIQUIDITY_USD)  || 5_000;
 const MIN_VOLUME_5M        = parseFloat(process.env.MIN_VOLUME_5M)      || 500;
 const MIN_TX_COUNT_5M      = parseInt(process.env.MIN_TX_COUNT_5M,  10) || 10;
@@ -47,16 +49,44 @@ function hasSufficientTransactions(pair) {
 }
 
 /**
- * Master filter — runs all checks in short-circuit order.
+ * Master filter — runs all synchronous checks in short-circuit order,
+ * then the async F3 CMSS copycat check as a final gate.
+ *
+ * F3 CMSS:
+ *   - Disabled by default (CMSS_ENABLED=false).
+ *   - When enabled, any pair whose name/symbol mimics a trending or
+ *     recently-alerted token is filtered out (returns false) so it never
+ *     reaches the alert path. This is different from the BCVS/CEBER/MSIS
+ *     modifiers which only adjust the rugscan score.
+ *   - On error or skip the check is treated as PASS (fail-open) so an API
+ *     hiccup never blocks all alerts.
+ *
  * @param {object} pair
- * @returns {boolean}
+ * @returns {Promise<boolean>}
  */
-function applyFilters(pair) {
-  if (!isSolana(pair))                return false;
-  if (!isNewPair(pair))               return false;
-  if (!hasSufficientLiquidity(pair))  return false;
-  if (!hasSufficientVolume(pair))     return false;
+async function applyFilters(pair) {
+  if (!isSolana(pair))                  return false;
+  if (!isNewPair(pair))                 return false;
+  if (!hasSufficientLiquidity(pair))    return false;
+  if (!hasSufficientVolume(pair))       return false;
   if (!hasSufficientTransactions(pair)) return false;
+
+  try {
+    const cm = await checkCopycat(pair);
+    if (cm && cm.ok === false) {
+      const sym = pair.baseToken?.symbol ?? pair.baseToken?.address ?? '?';
+      const matched = cm.details?.matched;
+      console.log(
+        `[CMSS] 🪞 Filtered copycat ${sym} — ${cm.reason}` +
+        (matched ? ` (vs "${matched.name || matched.symbol}")` : '')
+      );
+      return false;
+    }
+  } catch (err) {
+    // Fail-open: never let copycat errors block alerts.
+    console.warn(`[CMSS] check errored, treating as PASS: ${err.message}`);
+  }
+
   return true;
 }
 
