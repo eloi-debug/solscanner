@@ -1,129 +1,328 @@
-# Solana Token Scanner
+# solscanner
 
-A Node.js MVP that polls DexScreener for newly listed Solana token pairs,
-filters them by liquidity / volume / age, runs a RugCheck, and fires
-formatted Telegram alerts — no duplicate alerts, no third-party API keys
-required beyond Telegram.
+A Node.js service that polls DexScreener for newly-listed Solana token pairs,
+filters them by liquidity / volume / age / tx-count, calls the **rugscan**
+backend for a full risk scan, optionally records the alert into the
+**scanners/digest** SQLite database, and fires a single formatted Telegram
+alert per pair.
+
+```
+                      ┌──────────────────────────────────────────┐
+   DexScreener  ────▶ │  solscanner (this repo)                  │ ────▶ Telegram
+                      │   index.js → scanner.js → filters.js     │
+                      │                ├─ rugscan POST           │
+                      │                ├─ digestRecorder (opt)   │
+                      │                └─ telegram.js            │
+                      └──────────────────────────────────────────┘
+                                       │
+                                       │ optional: DIGEST_RECORDER_PATH
+                                       ▼
+                              scanners/digest/data/digest.db
+                              (drives 4 PM daily report)
+```
+
+This README replaces the original MVP doc (which still referred to a
+`checkRug()` placeholder). The placeholder is long gone — solscanner now talks
+to a real rugscan backend.
 
 ---
 
-## Project structure
+## Table of contents
+
+1. [What's in the repo](#whats-in-the-repo)
+2. [Data flow per scan tick](#data-flow-per-scan-tick)
+3. [Environment variables](#environment-variables)
+4. [Telegram alert format](#telegram-alert-format)
+5. [Common tasks (cookbook)](#common-tasks-cookbook)
+6. [Cross-repo wiring](#cross-repo-wiring)
+7. [Deploy (VM)](#deploy-vm)
+8. [Rules of engagement (for agents)](#rules-of-engagement-for-agents)
+9. [Common pitfalls](#common-pitfalls)
+
+---
+
+## What's in the repo
 
 ```
-solana-token-scanner/
-├── index.js        ← Entry point — boots the polling loop
-├── scanner.js      ← DexScreener fetch + scan orchestration + checkRug() placeholder
-├── filters.js      ← All pair-level filter logic (age, liquidity, volume, txns)
-├── telegram.js     ← Message builder + Telegram Bot API sender
-├── storage.js      ← In-memory Set + JSON file persistence for alerted pairs
-├── .env.example    ← Copy this to .env and fill in your values
-└── package.json
+solscanner/
+├── README.md            ← you are here
+├── package.json         deps: axios, dotenv
+├── index.js             Entry point. Loads .env, prints config, schedules
+│                         runSafeScan() every POLL_INTERVAL_SECONDS.
+├── scanner.js           One scan tick:
+│                          1. fetch DexScreener
+│                          2. filter pairs (filters.js)
+│                          3. call rugscan POST /api/scan/bundles
+│                          4. recordAlert(...) into digest (if configured)
+│                          5. sendAlert(...) via telegram.js
+│                          6. markAlerted(pair) in storage.js
+├── filters.js           Pure filter functions: isFreshPair, hasLiquidity,
+│                         hasVolume, hasTxActivity. Defaults live here.
+├── telegram.js          Message builder + Telegram Bot API sender.
+│                         Formats 24h volume, Volume Authenticity sub-scores
+│                         with band emojis, and each rugscan check line.
+├── digestRecorder.js    Optional bridge to scanners/digest. Loads the
+│                         recorder module from DIGEST_RECORDER_PATH at runtime;
+│                         silent no-op if the env var is unset or the path
+│                         doesn't resolve. Sync, never throws.
+├── storage.js           In-memory Set + JSON file (.alerted-pairs.json)
+│                         to prevent duplicate alerts across restarts.
+└── .alerted-pairs.json  Persistent dedupe set (gitignored).
 ```
 
 ---
 
-## Quick start
+## Data flow per scan tick
 
-### 1. Clone / copy the folder
-
-```bash
-cd solana-token-scanner
+```
+runSafeScan() in scanner.js
+│
+├─ axios.get(DEXSCREENER_PROFILES)         ← newly listed Solana pairs
+│
+├─ for each pair:
+│    ├─ if hasAlerted(pair.pairAddress)   → skip
+│    ├─ if !isFreshPair(pair)             → skip   (age > MAX_PAIR_AGE_MINUTES)
+│    ├─ if !hasLiquidity(pair)            → skip   (< MIN_LIQUIDITY_USD)
+│    ├─ if !hasVolume(pair)               → skip   (5m vol < MIN_VOLUME_5M)
+│    ├─ if !hasTxActivity(pair)           → skip   (5m tx count < MIN_TX_COUNT_5M)
+│    │
+│    ├─ rug = await scanWithRugScan(mint)             ← POST /api/scan/bundles
+│    │        returns { safe, score, label, flags, checks, bundles, volumeAuthenticity }
+│    │
+│    ├─ if !rug.safe                       → skip + log flags
+│    │
+│    ├─ recordAlert({ pair, rug.bundles, rug.volumeAuthenticity, … })  ← optional
+│    ├─ await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity)
+│    └─ markAlerted(pair.pairAddress)
+│
+└─ sleep POLL_INTERVAL_SECONDS, repeat
 ```
 
-### 2. Install dependencies
+Key behaviour:
+
+- **One alert per `pairAddress`, forever.** The dedupe set is persisted to
+  `.alerted-pairs.json`. Delete that file to "forget" everything.
+- **rugscan unreachable ≠ alert.** If the rugscan call fails, the pair is
+  treated as unsafe and is *not* alerted. That keeps low-signal noise out of
+  Telegram.
+- **digestRecorder is best-effort.** If `DIGEST_RECORDER_PATH` is unset, the
+  bridge prints one log line on boot and stays a no-op. The main alert flow
+  is unaffected.
+
+---
+
+## Environment variables
+
+Live in `.env` (gitignored). Copy `.env.example` to start.
+
+| Variable                  | Default                         | Purpose                                                                 |
+| ------------------------- | ------------------------------- | ----------------------------------------------------------------------- |
+| `TELEGRAM_BOT_TOKEN` **req** | —                            | Bot token for alerts                                                    |
+| `TELEGRAM_CHAT_ID` **req**   | —                            | Destination chat ID (negative for groups, e.g. `-1001234567890`)        |
+| `RUGSCAN_URL`             | `http://localhost:8000`         | rugscan FastAPI base URL. **In production set this to `:8001`.**        |
+| `POLL_INTERVAL_SECONDS`   | `60`                            | Time between DexScreener polls                                          |
+| `MAX_PAIR_AGE_MINUTES`    | `30`                            | Pair must be younger than this                                          |
+| `MIN_LIQUIDITY_USD`       | `5000`                          | Pair liquidity floor in USD                                             |
+| `MIN_VOLUME_5M`           | `500`                           | 5-minute volume floor in USD                                            |
+| `MIN_TX_COUNT_5M`         | `10`                            | 5-minute (buys + sells) floor                                           |
+| `DIGEST_RECORDER_PATH`    | _(unset)_                       | Path to `scanners/digest/src/recorder` to enable digest logging. On the VM: `/home/agencyboldsights/scanners/digest/src/recorder` |
+
+If `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing, the process logs a
+warning and continues — it just can't actually send.
+
+---
+
+## Telegram alert format
+
+A single alert renders all rugscan checks in one block with status emojis. The
+Volume Authenticity row shows the band emoji + sub-score breakdown:
+
+```
+🚀 *NEW PAIR*  TICKER / SOL
+💧 Liquidity:   $12,400
+📊 5m Volume:   $8,750  (buys 41 / sells 18)
+   └─ 24 hr Volume:  $112,300
+🏷  Address:    `7n8…abcd`
+🔗 https://dexscreener.com/solana/<pair>
+
+🛡 *RugScan:* 95 / 145  · *Good*
+
+✅ 🎭 Mint Authority      · revoked
+✅ 🧊 Freeze Authority    · revoked
+✅ 👥 Top Holders         · top10 = 38%
+✅ 💧 DEX Liquidity       · $12.4k
+✅ 🤖 Volume Authenticity · 🟢 ORGANIC
+       🍀 buy/sell symmetry     ·   8
+       🍀 tx-size dispersion    ·  18
+       🍋 wallet concentration  ·  44
+       🍀 time clustering       ·  22
+       🍀 vol/liquidity ratio   ·  29
+✅ 🧬 Bundle / Coordination · 2 clusters, largest 4
+✅ 🔥 LP Burn / Lock      · 100% burned
+✅ 🍯 Honeypot            · sell quote OK
+✅ 📌 Metadata Immutable   · ok
+✅ 🔎 Deployer Rep         · clean
+```
+
+### Band-emoji legend
+
+| Band         | Header colour | Sub-score emoji ranges                            |
+| ------------ | ------------- | ------------------------------------------------- |
+| `organic`    | 🟢            | sub-score 0-30 → 🍀                              |
+| `suspicious` | 🟡            | sub-score 31-69 → 🍋                             |
+| `likely_wash`| 🔴            | sub-score 70-100 → 🚩                            |
+| `unknown` / unavailable | ⚪ | (skipped)                                       |
+
+The "low / high" sub-score numbers come straight from the rugscan
+`volume_authenticity.sub_scores[].score` field. **Lower is more organic.**
+
+---
+
+## Common tasks (cookbook)
+
+### 1. Run locally against a local rugscan
 
 ```bash
+git clone <this-repo> && cd solscanner
+cp .env.example .env       # fill in TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID
+# rugscan must be running on http://localhost:8001
+echo 'RUGSCAN_URL=http://localhost:8001' >> .env
 npm install
-```
-
-### 3. Set up environment variables
-
-```bash
-cp .env.example .env
-# Then edit .env with your values
-```
-
-| Variable               | Required | Default | Description                                      |
-|------------------------|----------|---------|--------------------------------------------------|
-| `TELEGRAM_BOT_TOKEN`   | ✅       | —       | From @BotFather on Telegram                      |
-| `TELEGRAM_CHAT_ID`     | ✅       | —       | Your chat/channel ID (use @userinfobot to find)  |
-| `POLL_INTERVAL_SECONDS`| No       | `60`    | How often to poll DexScreener                    |
-| `MIN_LIQUIDITY_USD`    | No       | `5000`  | Minimum pool liquidity in USD                    |
-| `MIN_VOLUME_5M`        | No       | `500`   | Minimum 5-minute volume in USD                   |
-| `MIN_TX_COUNT_5M`      | No       | `10`    | Minimum combined buys+sells in last 5 min        |
-| `MAX_PAIR_AGE_MINUTES` | No       | `30`    | Maximum pair age to consider "new"               |
-
-### 4. Run
-
-```bash
 node index.js
-# or with hot reload (Node 18+):
-node --watch index.js
 ```
+
+You should see:
+
+```
+[Config] Poll interval:    60s
+[Config] Max pair age:     30 min
+[Config] Min liquidity:    $5,000
+[Config] Min 5m volume:    $500
+[Config] Min 5m tx count:  10
+[Storage] Loaded N previously alerted pair(s).
+[digestRecorder] DIGEST_RECORDER_PATH not set — digest logging disabled.
+```
+
+### 2. Loosen filters for testing
+
+Lower the floors **temporarily** in `.env`, restart, and **revert before
+merging**. Default values are tuned to keep Telegram quiet.
+
+```bash
+MIN_LIQUIDITY_USD=1000
+MIN_VOLUME_5M=100
+MIN_TX_COUNT_5M=3
+```
+
+### 3. Enable digest logging on the VM
+
+```bash
+echo 'DIGEST_RECORDER_PATH=/home/agencyboldsights/scanners/digest/src/recorder' >> .env
+sudo systemctl restart solscanner
+journalctl -u solscanner --since '1 min ago' | grep digestRecorder
+# expect: [digestRecorder] loaded from /home/agencyboldsights/scanners/digest/src/recorder
+```
+
+### 4. Wipe the dedupe set (re-allow already-alerted pairs)
+
+```bash
+rm .alerted-pairs.json
+# next tick rebuilds it from scratch
+```
+
+### 5. Add a new filter
+
+1. Add a pure function to `filters.js` (e.g. `hasBuySellRatio(pair)`).
+2. Export it. Pull it into `scanner.js` and call it after the existing filters.
+3. **Do not** change the existing default thresholds — add a new env var with
+   a conservative default that doesn't increase alert volume.
+
+### 6. Change the alert text
+
+Edit `telegram.js`. The message builder is the `buildMessage()` function near
+the bottom of the file. The Telegram payload uses **legacy Markdown** parse
+mode — every dynamic string must go through `escapeMd()` or you'll get
+"can't parse entities" errors.
+
+### 7. Read the last few alerts
+
+The alerts themselves live in your Telegram channel. The dedupe set is
+`.alerted-pairs.json`. For analytics, query the digest DB instead — see the
+`scanners/digest/` README.
 
 ---
 
-## Plugging in your RugCheck logic
+## Cross-repo wiring
 
-Open **scanner.js** and replace the placeholder function:
-
-```js
-/**
- * @param {string} tokenAddress - Solana mint address
- * @returns {Promise<{ safe: boolean, score: number|null, flags: string[] }>}
- */
-async function checkRug(tokenAddress) {
-  // ← Your existing RugCheck logic here
-  // Return { safe: true, score: 88, flags: [] }
-  // or     { safe: false, score: 12, flags: ['mint authority enabled'] }
-}
+```
+DexScreener  ─▶ solscanner ─POST /api/scan/bundles─▶ rugscan
+                    │
+                    ├─ Telegram bot   (alerts channel)
+                    │
+                    └─ digestRecorder ─▶ scanners/digest/data/digest.db
+                                          (drives 4 PM EOD report)
 ```
 
-Pairs where `safe === false` are silently skipped and marked as seen so they
-are not re-evaluated on the next cycle.
+- **rugscan** must be reachable at `RUGSCAN_URL`. On the VM that's
+  `http://127.0.0.1:8001`.
+- **scanners/digest** is *optional*. solscanner does not require it to run —
+  but if you want this chain's alerts to show up in the EOD digest you must
+  set `DIGEST_RECORDER_PATH`.
+- The base and bsc scanners (in the **scanners** repo) write to the **same**
+  digest DB through their own dispatcher hooks. There is exactly one digest DB
+  shared by all three chains.
 
 ---
 
-## Telegram message preview
+## Deploy (VM)
 
+Production lives on the GCP VM `solana-scanner` as user `agencyboldsights`.
+
+```bash
+ssh agencyboldsights@solana-scanner
+cd ~/solscanner
+git pull
+sudo systemctl restart solscanner
+sudo journalctl -u solscanner -f --since '5 min ago'
 ```
-🚀 New Solana Token Detected
 
-🪙 PepeCoin (PEPE)
-📊 Pair:   AbCd...XyZ
-🔑 Token:  1234...5678
-
-💧 Liquidity:         $12,500.00
-📈 Market Cap / FDV:  $240,000.00
-⚡ 5m Volume:         $3,400.00
-🔁 Buys / Sells (5m): 42 / 18
-
-🔗 View on DexScreener
-```
+- systemd unit: `/etc/systemd/system/solscanner.service`
+- `.env` lives in the repo root, **not** in `/etc`. Do not commit it.
 
 ---
 
-## How it works
+## Rules of engagement (for agents)
 
-1. Every `POLL_INTERVAL_SECONDS` the scanner calls
-   `GET https://api.dexscreener.com/token-profiles/latest/v1`
-   which returns ~30 of the most recently listed token profiles.
-2. Profiles are filtered to `chainId === 'solana'`.
-3. For each Solana token, pair data is fetched from
-   `GET https://api.dexscreener.com/latest/dex/tokens/{tokenAddress}`.
-4. Each pair is checked against all five filters (chain, age, liquidity,
-   volume, tx count). Failing pairs are skipped without being stored.
-5. Passing pairs are run through `checkRug()`.
-6. Safe pairs trigger a Telegram alert and are marked as alerted in both
-   memory (fast lookup) and a local `.alerted-pairs.json` file (restart-safe).
-7. A 350 ms delay between token requests and a 600 ms delay between Telegram
-   sends keep the scanner well within rate limits.
+The owner has limited coding bandwidth. **Always**:
+
+1. Work on a branch (`feat/…` or `chore/…`), never push to `main`.
+2. Commit format: `<type>(<scope>): <imperative summary>`.
+3. Open a PR via `gh pr create`. Wait for approval before merging.
+4. Include a **rollback** command in the final reply
+   (`git revert -m 1 <merge-sha>`).
+5. **Do not** lower the default filter thresholds in `filters.js` to debug.
+   Use `.env` overrides locally and revert before pushing.
+6. **No spam.** Any change that could increase Telegram alert volume must
+   explain the new dedupe / cooldown story in the PR description.
 
 ---
 
-## Notes
+## Common pitfalls
 
-- The scanner does **not** require any DexScreener API key for the endpoints used.
-- `.alerted-pairs.json` grows over time. You can safely delete it to reset the
-  "seen" state — the scanner will then re-alert any pairs that still pass filters.
-- For production, consider wrapping in `pm2` or a systemd service for auto-restart.
+- **rugscan-unreachable means no alert.** This is intentional. If you "fix"
+  this by alerting anyway, you'll get rugged tokens in Telegram.
+- **`.alerted-pairs.json` is the only persistence.** Deleting it (or losing
+  the VM disk) re-floods Telegram on the next pass. Back it up if it matters.
+- **Telegram legacy Markdown is unforgiving.** Always run new dynamic strings
+  through `escapeMd()` in `telegram.js`. Symptom of breakage: silent failure
+  + a Telegram API error in the logs.
+- **DexScreener rate limits.** The default 60 s poll is conservative. Don't
+  drop it below 30 s without proving you won't trip a 429.
+- **digestRecorder is best-effort.** If you make it required, you couple
+  solscanner's uptime to the digest service. Keep it optional.
+- **Don't reuse the same Telegram chat for solscanner and the digest.** The
+  digest has its own bot/chat env vars — see `scanners/digest/README.md`.
+
+---
+
+_Last updated: PR #5 (digestRecorder bridge) + PR #4 (24h volume + VA band emojis)._
