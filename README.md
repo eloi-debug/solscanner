@@ -67,7 +67,14 @@ solscanner/
 │                         doesn't resolve. Sync, never throws.
 ├── storage.js           In-memory Set + JSON file (.alerted-pairs.json)
 │                         to prevent duplicate alerts across restarts.
-└── .alerted-pairs.json  Persistent dedupe set (gitignored).
+├── copycat.js           F3 CMSS — string-distance copycat filter + cached
+│                         DexScreener boosts list. Pre-alert gate when
+│                         CMSS_ENABLED=true. See "F3 CMSS" section below.
+├── alertHistory.js      JSON-backed name/symbol history of past alerts,
+│                         used by copycat.js. Self-prunes at 7 days / 500 max.
+├── copycat.test.js      `node --test copycat.test.js` — 17 tests.
+├── .alerted-pairs.json  Persistent dedupe set (gitignored).
+└── .alert-history.json  Alert name/symbol history for CMSS (gitignored).
 ```
 
 ---
@@ -85,6 +92,7 @@ runSafeScan() in scanner.js
 │    ├─ if !hasLiquidity(pair)            → skip   (< MIN_LIQUIDITY_USD)
 │    ├─ if !hasVolume(pair)               → skip   (5m vol < MIN_VOLUME_5M)
 │    ├─ if !hasTxActivity(pair)           → skip   (5m tx count < MIN_TX_COUNT_5M)
+│    ├─ if CMSS_ENABLED && copycat FAIL   → skip   (mimics trending or recent alert)
 │    │
 │    ├─ rug = await scanWithRugScan(mint)             ← POST /api/scan/bundles
 │    │        returns { safe, score, label, flags, checks, bundles, volumeAuthenticity }
@@ -126,6 +134,13 @@ Live in `.env` (gitignored). Copy `.env.example` to start.
 | `MIN_VOLUME_5M`           | `500`                           | 5-minute volume floor in USD                                            |
 | `MIN_TX_COUNT_5M`         | `10`                            | 5-minute (buys + sells) floor                                           |
 | `DIGEST_RECORDER_PATH`    | _(unset)_                       | Path to `scanners/digest/src/recorder` to enable digest logging. On the VM: `/home/agencyboldsights/scanners/digest/src/recorder` |
+| `CMSS_ENABLED`            | `false`                         | F3 Copycat Mint Similarity Score — when `true`, filters out tokens whose name/symbol mimics a trending Solana token (DexScreener boosts) or one we recently alerted. **Pre-alert filter**: copycats never reach Telegram. |
+| `CMSS_LEV_MAX`            | `2`                             | Max Levenshtein distance to flag as copycat                             |
+| `CMSS_JW_MIN`             | `0.85`                          | Min Jaro-Winkler similarity to flag as copycat                          |
+| `CMSS_MIN_NAME_LEN`       | `4`                             | Names shorter than this (after normalisation) are skipped to avoid false positives on generic 3-char tickers |
+| `CMSS_TRENDING_TTL_MIN`   | `10`                            | TTL of the DexScreener boosts cache, in minutes                         |
+| `CMSS_HISTORY_DAYS`       | `7`                             | How long alert-history entries are retained for copycat comparison      |
+| `CMSS_HISTORY_MAX`        | `500`                           | Cap on alert-history entries (oldest pruned first)                      |
 
 If `TELEGRAM_BOT_TOKEN` or `TELEGRAM_CHAT_ID` is missing, the process logs a
 warning and continues — it just can't actually send.
@@ -194,6 +209,57 @@ When rugscan returns BCVS as `enabled=false` or `skipped_reason=not_pumpfun`
 suppressed** — no spam, no "N/A" rows. Solscanner is forward-compatible: any
 future modifier (CEBER, MSIS, …) rides on the same `risk_modifiers` envelope
 but needs its own renderer in `telegram.js`.
+
+### Copycat filter (F3 CMSS)
+
+Unlike BCVS/CEBER/MSIS which only *adjust* the rugscan score, **CMSS is a
+pre-alert filter** that runs inside `filters.js::applyFilters` (it's the
+final check before rugscan is even contacted). A copycat pair is dropped
+silently — it never reaches Telegram, never costs a rugscan call.
+
+**What counts as a copycat:**
+
+- Pair name/symbol is within `CMSS_LEV_MAX` (default 2) Levenshtein edits of
+  a trending token, **OR**
+- Jaro-Winkler similarity ≥ `CMSS_JW_MIN` (default 0.85) to a trending token
+- Exact matches (after normalisation) are **not** flagged — legit re-listings
+  of the same coin are allowed through
+- Names shorter than `CMSS_MIN_NAME_LEN` (default 4 chars after normalising)
+  are skipped so generic tickers like "SOL", "AI", "BTC" don't false-positive
+
+**What "trending" means:**
+
+1. DexScreener `/token-boosts/top/v1` (Solana entries only), hydrated for
+   name+symbol via `/tokens/v1/solana/{...}`. Cached in-process for
+   `CMSS_TRENDING_TTL_MIN` minutes (default 10). Soft-fails: keeps stale
+   data if the refresh fetch errors.
+2. Our own alerts in the last `CMSS_HISTORY_DAYS` days (default 7), stored in
+   `.alert-history.json`. Capped at `CMSS_HISTORY_MAX` (default 500), oldest
+   pruned first.
+
+**Fail-open:** if `checkCopycat` throws for any reason, `applyFilters` logs a
+warning and treats the pair as PASS — a DexScreener hiccup never blocks
+legitimate alerts.
+
+**Enable on the VM:**
+
+```bash
+echo 'CMSS_ENABLED=true' >> ~/solscanner/.env
+sudo systemctl restart solscanner
+sudo journalctl -u solscanner -f | grep CMSS
+```
+
+You'll see one of:
+```
+[CMSS] 🪞 Filtered copycat PEPA — matches trending token (vs "Pepe")
+[CMSS] check errored, treating as PASS: <reason>
+```
+
+**Disable:**
+```bash
+sed -i '/^CMSS_ENABLED=/d' ~/solscanner/.env
+sudo systemctl restart solscanner
+```
 
 ---
 

@@ -10,6 +10,7 @@ require('dotenv').config();
 
 const { scan }  = require('./scanner');
 const { load, size } = require('./storage');
+const { load: loadHistory } = require('./alertHistory');
 const {
   MIN_LIQUIDITY_USD,
   MIN_VOLUME_5M,
@@ -38,7 +39,8 @@ async function main() {
   console.log('═══════════════════════════════════════════');
 
   validateEnv();
-  load(); // Load previously alerted pairs from disk
+  load();        // Load previously alerted pairs from disk
+  loadHistory(); // F3 CMSS: load name/symbol alert history
 
   console.log(`[Config] Poll interval:    ${POLL_INTERVAL_SECONDS}s`);
   console.log(`[Config] Max pair age:     ${MAX_PAIR_AGE_MINUTES} min`);
@@ -46,6 +48,7 @@ async function main() {
   console.log(`[Config] Min 5m volume:    $${MIN_VOLUME_5M.toLocaleString()}`);
   console.log(`[Config] Min 5m tx count:  ${MIN_TX_COUNT_5M}`);
   console.log(`[Config] Known pairs (DB): ${size()}`);
+  console.log(`[Config] CMSS enabled:     ${String(process.env.CMSS_ENABLED || 'false').toLowerCase() === 'true'}`);
   console.log('═══════════════════════════════════════════\n');
 
   // Run first scan immediately, then on interval.

@@ -8,6 +8,7 @@ node_modules/
 
 # Runtime / state files
 .alerted-pairs.json
+.alert-history.json
 
 # Logs
 *.log

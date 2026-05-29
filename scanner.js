@@ -13,6 +13,7 @@ const { applyFilters }            = require('./filters');
 const { sendAlert }               = require('./telegram');
 const { recordAlert }             = require('./digestRecorder');
 const { hasAlerted, markAlerted } = require('./storage');
+const { recordAlertName }         = require('./alertHistory');
 
 // ─── DexScreener endpoints ───────────────────────────────────────────────────
 const PROFILES_URL = 'https://api.dexscreener.com/token-profiles/latest/v1';
@@ -147,7 +148,8 @@ async function scan() {
       if (!pairAddress) continue;
 
       if (hasAlerted(pairAddress)) { skippedSeen++; continue; }
-      if (!applyFilters(pair))     { skippedFilter++; continue; }
+      // applyFilters is async (F3 CMSS does an HTTP call on cache-miss).
+      if (!(await applyFilters(pair))) { skippedFilter++; continue; }
 
       const rug = await checkRug(tokenAddress);
 
@@ -174,6 +176,12 @@ async function scan() {
       // only renders modifier lines for keys that are present and enabled.
       await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity, rug.riskModifiers);
       markAlerted(pairAddress);
+      // F3 CMSS: remember name/symbol so future copycats can be detected.
+      recordAlertName({
+        name:   pair.baseToken?.name,
+        symbol: pair.baseToken?.symbol,
+        alerted_at: Date.now(),
+      });
       alertCount++;
 
       await sleep(TELEGRAM_DELAY_MS);
