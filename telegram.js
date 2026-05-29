@@ -256,6 +256,83 @@ function buildBundleSection(bundles) {
   );
 }
 
+// ─── Bonding-Curve Velocity (F1 BCVS) ─────────────────────────────────────
+
+/**
+ * Render the ⚡ Bonding Curve Velocity section.
+ *
+ * Suppressed entirely (returns '') when:
+ *   - bcvs is null/undefined
+ *   - bcvs.enabled === false (feature toggle off in rugscan)
+ *   - bcvs.skipped_reason is one of 'not_pumpfun' | 'disabled' | empty payload
+ *
+ * Otherwise renders a compact block with band emoji, time-to-grad,
+ * step count, and applied score penalty.
+ *
+ * @param {object|null|undefined} bcvs - risk_modifiers.bcvs object from rugscan
+ * @returns {string}
+ */
+function buildBcvsSection(bcvs) {
+  if (!bcvs || typeof bcvs !== 'object') return '';
+  if (bcvs.enabled === false) return '';
+
+  const skipReason = bcvs.skipped_reason || '';
+  if (skipReason === 'not_pumpfun' || skipReason === 'disabled') return '';
+
+  // Suppress when there is essentially nothing to show.
+  const band     = bcvs.band || '';
+  const details  = bcvs.details || {};
+  const ttg      = details.time_to_grad_s;
+  const steps    = details.steps_to_grad;
+  if (!band && ttg == null && steps == null && skipReason === '') return '';
+
+  // Emoji + label per band.
+  let emoji = '⚪';
+  let label = 'UNKNOWN';
+  if (band === 'PASS')      { emoji = '🟢'; label = 'PASS'; }
+  else if (band === 'WARN') { emoji = '🟡'; label = 'WARN'; }
+  else if (band === 'FAIL') { emoji = '🔴'; label = 'FAIL'; }
+
+  // Time-to-grad: render as "Xm Ys" or "Ys" when small.
+  let ttgLine = '';
+  if (typeof ttg === 'number' && isFinite(ttg) && ttg >= 0) {
+    const total = Math.round(ttg);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    const human = m > 0 ? `${m}m ${s}s` : `${s}s`;
+    ttgLine = `\n ├─ Time to graduation: *${human}*`;
+  }
+
+  // Steps line
+  let stepsLine = '';
+  if (typeof steps === 'number' && isFinite(steps) && steps >= 0) {
+    stepsLine = `\n ├─ Buy steps:          *${steps}*`;
+  }
+
+  // Penalty (only show when non-zero)
+  const penalty = Number(bcvs.penalty || 0);
+  const penaltyLine = penalty > 0
+    ? `\n └─ Score penalty: *-${penalty}*`
+    : '\n └─ Score penalty: *0*';
+
+  // If everything was skipped (no band, no metrics), show a single concise line.
+  if (!band && !ttgLine && !stepsLine) {
+    const reasonHuman = skipReason ? skipReason.replace(/_/g, ' ') : 'unavailable';
+    return (
+      `\n\n⚡ *Bonding Curve Velocity*\n` +
+      ` └─ _Skipped: ${reasonHuman}_`
+    );
+  }
+
+  return (
+    `\n\n⚡ *Bonding Curve Velocity*\n` +
+    ` ├─ Status: ${emoji} *${label}*` +
+    ttgLine +
+    stepsLine +
+    penaltyLine
+  );
+}
+
 // ─── Message builder ───────────────────────────────────────────────────────
 
 /**
@@ -264,9 +341,10 @@ function buildBundleSection(bundles) {
  * @param {number|null} rugScore - 0–100 score from rugscan (null if unavailable)
  * @param {object[]|null} checks - Full checks array from rugscan response
  * @param {string|null}  rugLabel - 'Good' | 'Warning' | 'Danger'
+ * @param {object|null}  riskModifiers - risk_modifiers object from rugscan (F1+)
  * @returns {string}
  */
-function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null) {
+function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null, riskModifiers = null) {
   const base      = pair.baseToken  || {};
   const liquidity = pair.liquidity  || {};
   const volume    = pair.volume     || {};
@@ -319,6 +397,7 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
   const checksSection = buildChecksSection(mergedChecks);
   const volumeAuthSection = buildVolumeAuthenticitySection(volumeAuthenticity);
   const bundleSection = buildBundleSection(bundles);
+  const bcvsSection = buildBcvsSection(riskModifiers && riskModifiers.bcvs);
 
   return (
     `🚀 *New Solana Token Detected*\n\n` +
@@ -334,6 +413,7 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
     checksSection +
     volumeAuthSection +
     bundleSection +
+    bcvsSection +
     `\n\n🔗 [View on DexScreener](${dexUrl})`
   );
 }
@@ -346,15 +426,16 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
  * @param {number|null} rugScore - 0–100 score from rugscan
  * @param {object[]|null} checks - Full checks array from rugscan response
  * @param {string|null}  rugLabel
+ * @param {object|null}  riskModifiers - risk_modifiers object from rugscan (F1+)
  * @returns {Promise<void>}
  */
-async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null) {
+async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null, riskModifiers = null) {
   if (!BOT_TOKEN || !CHAT_ID) {
     console.warn('[Telegram] ⚠️  BOT_TOKEN or CHAT_ID not set — alert skipped.');
     return;
   }
 
-  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles, volumeAuthenticity);
+  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles, volumeAuthenticity, riskModifiers);
   const url  = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
 
   try {
