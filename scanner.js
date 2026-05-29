@@ -11,6 +11,7 @@ const axios = require('axios');
 
 const { applyFilters }            = require('./filters');
 const { sendAlert }               = require('./telegram');
+const { recordAlert }             = require('./digestRecorder');
 const { hasAlerted, markAlerted } = require('./storage');
 
 // ─── DexScreener endpoints ───────────────────────────────────────────────────
@@ -154,6 +155,14 @@ async function scan() {
         skippedRug++;
         continue;
       }
+
+      // Log to digest DB (best-effort; never blocks alert send).
+      const honeypotCheck = (rug.checks || []).find((c) => c.id === 'honeypot');
+      recordAlert({
+        pair, score: rug.score, label: rug.label,
+        bundles: rug.bundles, volumeAuthenticity: rug.volumeAuthenticity,
+        honeypotStatus: honeypotCheck ? honeypotCheck.status : null,
+      });
 
       // Pass score, full checks array, and label to the alert
       await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity);
