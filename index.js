@@ -29,6 +29,22 @@ function validateEnv() {
   if (warnings.length) {
     warnings.forEach((w) => console.warn(`[Config] ⚠️  ${w} — alerts will be skipped`));
   }
+
+  // Digest recorder is optional but easy to forget. When it's not wired,
+  // solscanner runs fine but the scanner-digest DB stays empty for Solana,
+  // which in turn starves CEBER (F2) of rugged-cohort history and keeps it
+  // permanently in cold start. Surface a loud one-liner at boot so the
+  // operator notices.
+  if (!process.env.DIGEST_RECORDER_PATH) {
+    console.warn(
+      '[Config] ⚠️  DIGEST_RECORDER_PATH is not set — Solana alerts will NOT be '
+      + 'recorded to the digest DB. CEBER (F2) will stay in cold start until this '
+      + 'is wired. Fix: add DIGEST_RECORDER_PATH=/path/to/scanners/digest/src/recorder '
+      + 'to .env and restart.'
+    );
+  } else {
+    console.log(`[Config] Digest recorder:  ${process.env.DIGEST_RECORDER_PATH}`);
+  }
 }
 
 // ─── Start ────────────────────────────────────────────────────────────────────
