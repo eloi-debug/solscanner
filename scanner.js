@@ -149,7 +149,9 @@ async function scan() {
 
       if (hasAlerted(pairAddress)) { skippedSeen++; continue; }
       // applyFilters is async (F3 CMSS does an HTTP call on cache-miss).
-      if (!(await applyFilters(pair))) { skippedFilter++; continue; }
+      // Returns { passed, cmss } so the CMSS result can be rendered on the alert.
+      const filterResult = await applyFilters(pair);
+      if (!filterResult.passed) { skippedFilter++; continue; }
 
       const rug = await checkRug(tokenAddress);
 
@@ -174,7 +176,13 @@ async function scan() {
       // Pass score, full checks array, label, and any risk-modifier payloads
       // (e.g. BCVS) to the alert. riskModifiers may be empty — telegram.js
       // only renders modifier lines for keys that are present and enabled.
-      await sendAlert(pair, rug.score, rug.checks, rug.label, rug.bundles, rug.volumeAuthenticity, rug.riskModifiers);
+      // The CMSS result is threaded so telegram.js can render a visible
+      // "🪞 Copycat Check: PASS" line, confirming the filter ran.
+      await sendAlert(
+        pair, rug.score, rug.checks, rug.label,
+        rug.bundles, rug.volumeAuthenticity, rug.riskModifiers,
+        filterResult.cmss,
+      );
       markAlerted(pairAddress);
       // F3 CMSS: remember name/symbol so future copycats can be detected.
       recordAlertName({
