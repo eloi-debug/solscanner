@@ -10,9 +10,11 @@
  *   - BCVS status no longer "UNKNOWN" when band is lowercase OR uppercase
  *   - BCVS reads time_to_grad_seconds (legacy) as well as time_to_grad_s (new)
  *   - "Buy steps: 1000" is now "Curve events: 1000+" when truncated
- *   - CEBER section renders when present
- *   - MSIS section renders when present
- *   - All three are suppressed cleanly when disabled / skipped
+ *   - CEBER section renders when present, including cold-start visibility
+ *   - MSIS section renders with spec-aligned "MEV Sandwich Intensity" naming
+ *     and the new sandwiched_volume_pct line (with count-based fallback)
+ *   - CMSS section renders a visible PASS/FAIL line on alerts
+ *   - All four are suppressed cleanly when disabled / skipped
  */
 
 const test   = require('node:test');
@@ -22,6 +24,7 @@ const {
   buildBcvsSection,
   buildCeberSection,
   buildMsisSection,
+  buildCmssSection,
 } = require('./telegram');
 
 // ─── BCVS ───────────────────────────────────────────────────────────────────
@@ -120,12 +123,24 @@ test('CEBER: FAIL band renders full block with overlap + matches', () => {
   assert.match(out, /-12/);
 });
 
-test('CEBER: suppressed on insufficient_history (cold start)', () => {
+test('CEBER: insufficient_history renders a visible cold-start line', () => {
+  const out = buildCeberSection({
+    enabled: true, ok: true, band: null, penalty: 0,
+    skipped_reason: 'insufficient_history',
+    details: { rugged_cohorts_compared: 12 },
+  });
+  assert.match(out, /Creator Eligibility \(CEBER\)/);
+  assert.match(out, /Building history/);
+  assert.match(out, /12 rugged cohorts learned/);
+});
+
+test('CEBER: insufficient_history without cohort count still renders', () => {
   const out = buildCeberSection({
     enabled: true, ok: true, band: null, penalty: 0,
     skipped_reason: 'insufficient_history', details: {},
   });
-  assert.equal(out, '');
+  assert.match(out, /Creator Eligibility \(CEBER\)/);
+  assert.match(out, /Building history — cold start/);
 });
 
 test('CEBER: suppressed when disabled', () => {
@@ -143,7 +158,7 @@ test('CEBER: suppressed when payload missing', () => {
 
 // ─── MSIS ───────────────────────────────────────────────────────────────────
 
-test('MSIS: FAIL band renders incidents + wallets', () => {
+test('MSIS: section header is spec-aligned "MEV Sandwich Intensity"', () => {
   const out = buildMsisSection({
     enabled: true, ok: false, band: 'FAIL', penalty: 10,
     skipped_reason: '',
@@ -154,12 +169,43 @@ test('MSIS: FAIL band renders incidents + wallets', () => {
       sample_incident: { slot: 312345678 },
     },
   });
-  assert.match(out, /Multi-Swap Insider \(MSIS\)/);
+  assert.match(out, /MEV Sandwich Intensity \(MSIS\)/);
+  // Confirm the legacy mis-name is gone from the header.
+  assert.doesNotMatch(out, /Multi-Swap Insider/);
+});
+
+test('MSIS: FAIL band renders sandwich triplets (count fallback) + attackers', () => {
+  const out = buildMsisSection({
+    enabled: true, ok: false, band: 'FAIL', penalty: 10,
+    skipped_reason: '',
+    details: {
+      incidents: 5,
+      txs_inspected: 100,
+      attacker_wallets: ['11111111aaaaaaaa', '22222222bbbbbbbb'],
+      sample_incident: { slot: 312345678 },
+    },
+  });
   assert.match(out, /Status: 🔴 \*FAIL\*/);
-  assert.match(out, /Insider incidents: \*5\* in \*100\* txs/);
-  assert.match(out, /Wallets: \*2\*/);
+  assert.match(out, /Sandwich triplets: \*5\* in \*100\* txs/);
+  assert.match(out, /Attacker wallets: \*2\*/);
   assert.match(out, /Sample slot:/);
   assert.match(out, /-10/);
+});
+
+test('MSIS: prefers sandwiched_volume_pct over count when present (spec-aligned)', () => {
+  const out = buildMsisSection({
+    enabled: true, ok: false, band: 'FAIL', penalty: 10,
+    skipped_reason: '',
+    details: {
+      sandwiched_volume_pct: 47.3,
+      incidents: 5,
+      txs_inspected: 100,
+      attacker_wallets: [],
+    },
+  });
+  assert.match(out, /Sandwiched volume: \*47\.3%\* across \*100\* txs/);
+  // When percentage line is present, the count-based fallback must NOT render.
+  assert.doesNotMatch(out, /Sandwich triplets:/);
 });
 
 test('MSIS: WARN band with single incident, no sample', () => {
@@ -169,8 +215,8 @@ test('MSIS: WARN band with single incident, no sample', () => {
     details: { incidents: 1, txs_inspected: 80, attacker_wallets: [] },
   });
   assert.match(out, /Status: 🟡 \*WARN\*/);
-  assert.match(out, /Insider incidents: \*1\* in \*80\* txs/);
-  assert.doesNotMatch(out, /Wallets:/);
+  assert.match(out, /Sandwich triplets: \*1\* in \*80\* txs/);
+  assert.doesNotMatch(out, /Attacker wallets:/);
   assert.doesNotMatch(out, /Sample slot:/);
 });
 
@@ -185,4 +231,38 @@ test('MSIS: suppressed when disabled', () => {
 test('MSIS: suppressed when payload missing', () => {
   assert.equal(buildMsisSection(null), '');
   assert.equal(buildMsisSection({}), '');
+});
+
+// ─── CMSS ──────────────────────────────────────────────────
+
+test('CMSS: PASS renders a visible 🪞 PASS line', () => {
+  const out = buildCmssSection({ ok: true, band: 'PASS', reason: '', details: {} });
+  assert.match(out, /Copycat Check \(CMSS\)/);
+  assert.match(out, /Status: 🟢 \*PASS\*/);
+  assert.match(out, /distinct from trending/);
+});
+
+test('CMSS: PASS (lowercase band) is normalized', () => {
+  const out = buildCmssSection({ ok: true, band: 'pass', reason: '', details: {} });
+  assert.match(out, /Status: 🟢 \*PASS\*/);
+});
+
+test('CMSS: FAIL renders matched name (for completeness; usually filtered)', () => {
+  const out = buildCmssSection({
+    ok: false, band: 'FAIL', reason: 'levenshtein',
+    details: { matched: { name: 'NIKOGE', symbol: 'NIKOGE' } },
+  });
+  assert.match(out, /Status: 🔴 \*FAIL\*/);
+  assert.match(out, /NIKOGE/);
+});
+
+test('CMSS: SKIPPED (CMSS_ENABLED=false) suppresses entirely', () => {
+  const out = buildCmssSection({ ok: true, band: 'SKIPPED', reason: 'CMSS_ENABLED=false', details: {} });
+  assert.equal(out, '');
+});
+
+test('CMSS: suppressed when payload missing or empty', () => {
+  assert.equal(buildCmssSection(null), '');
+  assert.equal(buildCmssSection(undefined), '');
+  assert.equal(buildCmssSection({}), '');
 });

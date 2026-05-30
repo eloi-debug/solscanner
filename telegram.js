@@ -355,18 +355,33 @@ function buildBcvsSection(bcvs) {
  *     details: { overlap_pct, overlap_count, buyers_sampled,
  *                rugged_cohorts_compared, matched_rugs[] } }
  *
- * Suppress entirely when:
- *   - payload missing
- *   - enabled=false
- *   - skipped_reason === 'disabled' or 'insufficient_history'
- *     (cold-start; no actionable signal yet)
+ * Suppression rules:
+ *   - Suppress only when payload missing or enabled=false.
+ *   - skipped_reason === 'disabled'              → suppress (service off)
+ *   - skipped_reason === 'insufficient_history'  → render a visible
+ *     cold-start line so the user knows CEBER is running but still
+ *     accumulating rugged-cohort history.
  */
 function buildCeberSection(ceber) {
   if (!ceber || typeof ceber !== 'object') return '';
   if (ceber.enabled === false) return '';
 
   const skipReason = ceber.skipped_reason || '';
-  if (skipReason === 'disabled' || skipReason === 'insufficient_history') return '';
+  if (skipReason === 'disabled') return '';
+
+  // Cold-start: DB doesn't yet have enough rugged cohorts to compare against.
+  // Surface this explicitly so the user sees CEBER is wired and running.
+  if (skipReason === 'insufficient_history') {
+    const details = ceber.details || {};
+    const cohorts = details.rugged_cohorts_compared;
+    const learnedLine = cohorts != null
+      ? ` └─ _Building history — ${cohorts} rugged cohorts learned so far_`
+      : ` └─ _Building history — cold start_`;
+    return (
+      `\n\n👤 *Creator Eligibility (CEBER)*\n` +
+      learnedLine
+    );
+  }
 
   const band    = String(ceber.band || '').toUpperCase();
   const details = ceber.details || {};
@@ -422,16 +437,26 @@ function buildCeberSection(ceber) {
   );
 }
 
-// ─── Multi-Swap Insider (F4 MSIS) ──────────────────────────────────
+// ─── MEV Sandwich Intensity Score (F4 MSIS) ────────────────────────
 
 /**
- * Render the 🎯 Multi-Swap Insider (MSIS) section.
+ * Render the 🎯 MEV Sandwich Intensity (MSIS) section.
+ *
+ * Per the F4 spec, MSIS detects sandwich-attack triplets on the pool:
+ * a buy by attacker A, an intermediate victim buy by a different wallet,
+ * and a sell by attacker A — all within the same slot window.
  *
  * The rugscan service returns:
  *   { enabled, ok, band: 'PASS'|'WARN'|'FAIL'|null, penalty, skipped_reason,
- *     details: { incidents, txs_inspected, attacker_wallets[], sample_incident } }
+ *     details: { incidents, txs_inspected, attacker_wallets[], sample_incident,
+ *                sandwiched_volume_pct? } }
  *
- * Suppress when payload missing, disabled, or insufficient data.
+ * Note: `sandwiched_volume_pct` is added by the rugscan PR that
+ * realigns the metric to spec (≥40 FAIL / 15–39 WARN / <15 PASS).
+ * Until that lands the renderer falls back to `incidents` so existing
+ * alerts keep working.
+ *
+ * Suppress when payload missing, disabled, or no data at all.
  */
 function buildMsisSection(msis) {
   if (!msis || typeof msis !== 'object') return '';
@@ -446,13 +471,14 @@ function buildMsisSection(msis) {
   const txsInspected  = details.txs_inspected;
   const attackers     = Array.isArray(details.attacker_wallets) ? details.attacker_wallets : [];
   const sample        = details.sample_incident;
+  const sandwichedPct = details.sandwiched_volume_pct;
   const penalty       = Number(msis.penalty || 0);
 
-  if (!band && incidents == null && !skipReason) return '';
+  if (!band && incidents == null && sandwichedPct == null && !skipReason) return '';
 
-  if (skipReason && incidents == null) {
+  if (skipReason && incidents == null && sandwichedPct == null) {
     return (
-      `\n\n🎯 *Multi-Swap Insider (MSIS)*\n` +
+      `\n\n🎯 *MEV Sandwich Intensity (MSIS)*\n` +
       ` └─ _Skipped: ${skipReason.replace(/_/g, ' ')}_`
     );
   }
@@ -463,13 +489,20 @@ function buildMsisSection(msis) {
   else if (band === 'WARN') { emoji = '🟡'; label = 'WARN'; }
   else if (band === 'FAIL') { emoji = '🔴'; label = 'FAIL'; }
 
+  // Prefer the spec-aligned sandwich-volume-percentage line when present.
+  // Fall back to the count-based line so existing rugscan responses still
+  // render until the spec-alignment PR ships.
+  const volumePctLine =
+    sandwichedPct != null
+      ? `\n ├─ Sandwiched volume: *${fmt(sandwichedPct, 1)}%* across *${txsInspected ?? '?'}* txs`
+      : '';
   const incidentsLine =
-    incidents != null
-      ? `\n ├─ Insider incidents: *${incidents}* in *${txsInspected ?? '?'}* txs`
+    sandwichedPct == null && incidents != null
+      ? `\n ├─ Sandwich triplets: *${incidents}* in *${txsInspected ?? '?'}* txs`
       : '';
   const attackersLine =
     attackers.length > 0
-      ? `\n ├─ Wallets: *${attackers.length}* (e.g. _${escapeMd(String(attackers[0]).slice(0, 8) + '…')}_)`
+      ? `\n ├─ Attacker wallets: *${attackers.length}* (e.g. _${escapeMd(String(attackers[0]).slice(0, 8) + '…')}_)`
       : '';
   const sampleLine =
     sample && typeof sample === 'object' && sample.slot
@@ -481,13 +514,61 @@ function buildMsisSection(msis) {
       : `\n └─ Score penalty: *0*`;
 
   return (
-    `\n\n🎯 *Multi-Swap Insider (MSIS)*\n` +
+    `\n\n🎯 *MEV Sandwich Intensity (MSIS)*\n` +
     ` ├─ Status: ${emoji} *${label}*` +
+    volumePctLine +
     incidentsLine +
     attackersLine +
     sampleLine +
     penaltyLine
   );
+}
+
+// ─── Copycat Mint Similarity Score (F3 CMSS) ───────────────────────
+
+/**
+ * Render the 🪞 Copycat Check (CMSS) section.
+ *
+ * CMSS is a *pre-alert filter* — copycat tokens are dropped before the
+ * alert is even built. Tokens that DO alert by definition passed the
+ * copycat check, so this renderer exists to give the user a visible
+ * "filter ran and passed" line on every alert when CMSS_ENABLED=true.
+ *
+ * Expected input shape (from copycat.checkCopycat):
+ *   { ok, band: 'PASS'|'FAIL'|'SKIPPED', reason, details }
+ *
+ * Render rules:
+ *   - missing/null  → suppress (CMSS disabled or wasn't run)
+ *   - band==='SKIPPED' (e.g. CMSS_ENABLED=false) → suppress
+ *   - band==='PASS' → render a single-line green PASS
+ *   - band==='FAIL' → render but note this is unexpected (FAILs are
+ *     filtered out before sendAlert; included for completeness)
+ */
+function buildCmssSection(cmss) {
+  if (!cmss || typeof cmss !== 'object') return '';
+
+  const band = String(cmss.band || '').toUpperCase();
+  if (band === 'SKIPPED' || band === '') return '';
+
+  if (band === 'PASS') {
+    return (
+      `\n\n🪞 *Copycat Check (CMSS)*\n` +
+      ` └─ Status: 🟢 *PASS* — name distinct from trending & recent alerts`
+    );
+  }
+
+  if (band === 'FAIL') {
+    const matched = cmss.details && cmss.details.matched;
+    const matchedLabel = matched
+      ? (matched.name || matched.symbol || 'unknown')
+      : 'unknown';
+    return (
+      `\n\n🪞 *Copycat Check (CMSS)*\n` +
+      ` └─ Status: 🔴 *FAIL* — close match to _${escapeMd(String(matchedLabel).slice(0, 24))}_`
+    );
+  }
+
+  return '';
 }
 
 // ─── Message builder ───────────────────────────────────────────────────────
@@ -499,9 +580,10 @@ function buildMsisSection(msis) {
  * @param {object[]|null} checks - Full checks array from rugscan response
  * @param {string|null}  rugLabel - 'Good' | 'Warning' | 'Danger'
  * @param {object|null}  riskModifiers - risk_modifiers object from rugscan (F1+)
+ * @param {object|null}  cmss - F3 copycat check result from copycat.checkCopycat
  * @returns {string}
  */
-function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null, riskModifiers = null) {
+function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null, riskModifiers = null, cmss = null) {
   const base      = pair.baseToken  || {};
   const liquidity = pair.liquidity  || {};
   const volume    = pair.volume     || {};
@@ -559,6 +641,9 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
   const bcvsSection  = buildBcvsSection(riskModifiers && riskModifiers.bcvs);
   const ceberSection = buildCeberSection(riskModifiers && riskModifiers.ceber);
   const msisSection  = buildMsisSection(riskModifiers && riskModifiers.msis);
+  // F3 CMSS is a pre-alert filter — by the time we get here the token
+  // passed. Render a visible PASS line so the user knows the filter ran.
+  const cmssSection  = buildCmssSection(cmss);
 
   return (
     `🚀 *New Solana Token Detected*\n\n` +
@@ -577,6 +662,7 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
     bcvsSection +
     ceberSection +
     msisSection +
+    cmssSection +
     `\n\n🔗 [View on DexScreener](${dexUrl})`
   );
 }
@@ -590,15 +676,16 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
  * @param {object[]|null} checks - Full checks array from rugscan response
  * @param {string|null}  rugLabel
  * @param {object|null}  riskModifiers - risk_modifiers object from rugscan (F1+)
+ * @param {object|null}  cmss - F3 copycat check result from copycat.checkCopycat
  * @returns {Promise<void>}
  */
-async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null, riskModifiers = null) {
+async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, bundles = null, volumeAuthenticity = null, riskModifiers = null, cmss = null) {
   if (!BOT_TOKEN || !CHAT_ID) {
     console.warn('[Telegram] ⚠️  BOT_TOKEN or CHAT_ID not set — alert skipped.');
     return;
   }
 
-  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles, volumeAuthenticity, riskModifiers);
+  const text = buildMessage(pair, rugScore, checks, rugLabel, bundles, volumeAuthenticity, riskModifiers, cmss);
   const url  = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
 
   try {
@@ -642,4 +729,5 @@ module.exports = {
   buildBcvsSection,
   buildCeberSection,
   buildMsisSection,
+  buildCmssSection,
 };

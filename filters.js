@@ -55,39 +55,48 @@ function hasSufficientTransactions(pair) {
  * F3 CMSS:
  *   - Disabled by default (CMSS_ENABLED=false).
  *   - When enabled, any pair whose name/symbol mimics a trending or
- *     recently-alerted token is filtered out (returns false) so it never
+ *     recently-alerted token is filtered out (passed=false) so it never
  *     reaches the alert path. This is different from the BCVS/CEBER/MSIS
  *     modifiers which only adjust the rugscan score.
  *   - On error or skip the check is treated as PASS (fail-open) so an API
  *     hiccup never blocks all alerts.
  *
+ * Return shape: { passed: boolean, cmss: object|null }
+ *   - passed   — true if the pair survived every filter (alert it)
+ *   - cmss     — the raw result from checkCopycat (PASS/FAIL/SKIPPED) so
+ *                the alert renderer can show a visible CMSS line. null
+ *                when the pair was rejected before CMSS ran or CMSS
+ *                errored (fail-open).
+ *
  * @param {object} pair
- * @returns {Promise<boolean>}
+ * @returns {Promise<{passed: boolean, cmss: object|null}>}
  */
 async function applyFilters(pair) {
-  if (!isSolana(pair))                  return false;
-  if (!isNewPair(pair))                 return false;
-  if (!hasSufficientLiquidity(pair))    return false;
-  if (!hasSufficientVolume(pair))       return false;
-  if (!hasSufficientTransactions(pair)) return false;
+  if (!isSolana(pair))                  return { passed: false, cmss: null };
+  if (!isNewPair(pair))                 return { passed: false, cmss: null };
+  if (!hasSufficientLiquidity(pair))    return { passed: false, cmss: null };
+  if (!hasSufficientVolume(pair))       return { passed: false, cmss: null };
+  if (!hasSufficientTransactions(pair)) return { passed: false, cmss: null };
 
+  let cmss = null;
   try {
-    const cm = await checkCopycat(pair);
-    if (cm && cm.ok === false) {
+    cmss = await checkCopycat(pair);
+    if (cmss && cmss.ok === false) {
       const sym = pair.baseToken?.symbol ?? pair.baseToken?.address ?? '?';
-      const matched = cm.details?.matched;
+      const matched = cmss.details?.matched;
       console.log(
-        `[CMSS] 🪞 Filtered copycat ${sym} — ${cm.reason}` +
+        `[CMSS] 🪞 Filtered copycat ${sym} — ${cmss.reason}` +
         (matched ? ` (vs "${matched.name || matched.symbol}")` : '')
       );
-      return false;
+      return { passed: false, cmss };
     }
   } catch (err) {
     // Fail-open: never let copycat errors block alerts.
     console.warn(`[CMSS] check errored, treating as PASS: ${err.message}`);
+    cmss = null;
   }
 
-  return true;
+  return { passed: true, cmss };
 }
 
 module.exports = {
