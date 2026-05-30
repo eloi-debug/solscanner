@@ -279,11 +279,16 @@ function buildBcvsSection(bcvs) {
   const skipReason = bcvs.skipped_reason || '';
   if (skipReason === 'not_pumpfun' || skipReason === 'disabled') return '';
 
-  // Suppress when there is essentially nothing to show.
-  const band     = bcvs.band || '';
+  // Case-insensitive on band so we tolerate either UPPERCASE (canonical) or
+  // lowercase (older BCVS payloads pre-fix). Keep canonical UPPER for display.
+  const band     = String(bcvs.band || '').toUpperCase();
   const details  = bcvs.details || {};
-  const ttg      = details.time_to_grad_s;
+  // Field-name compat: F1 originally exposed `time_to_grad_seconds`; the
+  // alias `time_to_grad_s` was added later. Read both so the line renders
+  // regardless of which rugscan version produced the payload.
+  const ttg      = details.time_to_grad_s ?? details.time_to_grad_seconds;
   const steps    = details.steps_to_grad;
+  const truncated = details.steps_truncated === true;
   if (!band && ttg == null && steps == null && skipReason === '') return '';
 
   // Emoji + label per band.
@@ -303,10 +308,17 @@ function buildBcvsSection(bcvs) {
     ttgLine = `\n ├─ Time to graduation: *${human}*`;
   }
 
-  // Steps line
+  // Curve-events line. The previous label was "Buy steps" which was
+  // misleading — the underlying number is the total signature count on the
+  // Pump.fun bonding-curve PDA (creates + buys + sells + migration), and it
+  // is capped at MAX_SIGS=1000 in the service. We now (a) relabel to "Curve
+  // events" so it matches the actual semantics and (b) append a "+"
+  // indicator when the count was truncated so 1000 doesn't look like a
+  // suspicious round number every time.
   let stepsLine = '';
   if (typeof steps === 'number' && isFinite(steps) && steps >= 0) {
-    stepsLine = `\n ├─ Buy steps:          *${steps}*`;
+    const display = truncated ? `${steps}+` : `${steps}`;
+    stepsLine = `\n ├─ Curve events:       *${display}*`;
   }
 
   // Penalty (only show when non-zero)
@@ -329,6 +341,151 @@ function buildBcvsSection(bcvs) {
     ` ├─ Status: ${emoji} *${label}*` +
     ttgLine +
     stepsLine +
+    penaltyLine
+  );
+}
+
+// ─── Creator-Eligibility / Bad-Reputation (F2 CEBER) ────────────────────
+
+/**
+ * Render the 👤 Creator Eligibility (CEBER) section.
+ *
+ * The rugscan service returns:
+ *   { enabled, ok, band: 'PASS'|'WARN'|'FAIL'|null, penalty, skipped_reason,
+ *     details: { overlap_pct, overlap_count, buyers_sampled,
+ *                rugged_cohorts_compared, matched_rugs[] } }
+ *
+ * Suppress entirely when:
+ *   - payload missing
+ *   - enabled=false
+ *   - skipped_reason === 'disabled' or 'insufficient_history'
+ *     (cold-start; no actionable signal yet)
+ */
+function buildCeberSection(ceber) {
+  if (!ceber || typeof ceber !== 'object') return '';
+  if (ceber.enabled === false) return '';
+
+  const skipReason = ceber.skipped_reason || '';
+  if (skipReason === 'disabled' || skipReason === 'insufficient_history') return '';
+
+  const band    = String(ceber.band || '').toUpperCase();
+  const details = ceber.details || {};
+  const overlapPct   = details.overlap_pct;
+  const overlapCount = details.overlap_count;
+  const buyersSamp   = details.buyers_sampled;
+  const cohorts      = details.rugged_cohorts_compared;
+  const matched      = Array.isArray(details.matched_rugs) ? details.matched_rugs : [];
+  const penalty      = Number(ceber.penalty || 0);
+
+  // Nothing useful to show.
+  if (!band && overlapPct == null && overlapCount == null && !skipReason) return '';
+
+  // Skipped path (e.g. no_buyers_found) — single-line summary.
+  if (skipReason && overlapPct == null) {
+    return (
+      `\n\n👤 *Creator Eligibility (CEBER)*\n` +
+      ` └─ _Skipped: ${skipReason.replace(/_/g, ' ')}_`
+    );
+  }
+
+  let emoji = '⚪';
+  let label = 'UNKNOWN';
+  if (band === 'PASS')      { emoji = '🟢'; label = 'PASS'; }
+  else if (band === 'WARN') { emoji = '🟡'; label = 'WARN'; }
+  else if (band === 'FAIL') { emoji = '🔴'; label = 'FAIL'; }
+
+  const overlapLine =
+    overlapPct != null
+      ? `\n ├─ Rugged-buyer overlap: *${fmt(overlapPct, 1)}%* (${overlapCount ?? 0} wallets)`
+      : '';
+  const sampleLine =
+    buyersSamp != null && cohorts != null
+      ? `\n ├─ Sample: *${buyersSamp}* buyers vs *${cohorts}* rugged cohorts`
+      : '';
+  // Truncate the matched-rugs preview to keep the message compact.
+  const matchedLine =
+    matched.length > 0
+      ? `\n ├─ Matches: _${matched.slice(0, 3).map((m) => escapeMd(String(m).slice(0, 8) + '…')).join(', ')}_`
+      : '';
+  const penaltyLine =
+    penalty > 0
+      ? `\n └─ Score penalty: *-${penalty}*`
+      : `\n └─ Score penalty: *0*`;
+
+  return (
+    `\n\n👤 *Creator Eligibility (CEBER)*\n` +
+    ` ├─ Status: ${emoji} *${label}*` +
+    overlapLine +
+    sampleLine +
+    matchedLine +
+    penaltyLine
+  );
+}
+
+// ─── Multi-Swap Insider (F4 MSIS) ──────────────────────────────────
+
+/**
+ * Render the 🎯 Multi-Swap Insider (MSIS) section.
+ *
+ * The rugscan service returns:
+ *   { enabled, ok, band: 'PASS'|'WARN'|'FAIL'|null, penalty, skipped_reason,
+ *     details: { incidents, txs_inspected, attacker_wallets[], sample_incident } }
+ *
+ * Suppress when payload missing, disabled, or insufficient data.
+ */
+function buildMsisSection(msis) {
+  if (!msis || typeof msis !== 'object') return '';
+  if (msis.enabled === false) return '';
+
+  const skipReason = msis.skipped_reason || '';
+  if (skipReason === 'disabled') return '';
+
+  const band    = String(msis.band || '').toUpperCase();
+  const details = msis.details || {};
+  const incidents     = details.incidents;
+  const txsInspected  = details.txs_inspected;
+  const attackers     = Array.isArray(details.attacker_wallets) ? details.attacker_wallets : [];
+  const sample        = details.sample_incident;
+  const penalty       = Number(msis.penalty || 0);
+
+  if (!band && incidents == null && !skipReason) return '';
+
+  if (skipReason && incidents == null) {
+    return (
+      `\n\n🎯 *Multi-Swap Insider (MSIS)*\n` +
+      ` └─ _Skipped: ${skipReason.replace(/_/g, ' ')}_`
+    );
+  }
+
+  let emoji = '⚪';
+  let label = 'UNKNOWN';
+  if (band === 'PASS')      { emoji = '🟢'; label = 'PASS'; }
+  else if (band === 'WARN') { emoji = '🟡'; label = 'WARN'; }
+  else if (band === 'FAIL') { emoji = '🔴'; label = 'FAIL'; }
+
+  const incidentsLine =
+    incidents != null
+      ? `\n ├─ Insider incidents: *${incidents}* in *${txsInspected ?? '?'}* txs`
+      : '';
+  const attackersLine =
+    attackers.length > 0
+      ? `\n ├─ Wallets: *${attackers.length}* (e.g. _${escapeMd(String(attackers[0]).slice(0, 8) + '…')}_)`
+      : '';
+  const sampleLine =
+    sample && typeof sample === 'object' && sample.slot
+      ? `\n ├─ Sample slot: \`${sample.slot}\``
+      : '';
+  const penaltyLine =
+    penalty > 0
+      ? `\n └─ Score penalty: *-${penalty}*`
+      : `\n └─ Score penalty: *0*`;
+
+  return (
+    `\n\n🎯 *Multi-Swap Insider (MSIS)*\n` +
+    ` ├─ Status: ${emoji} *${label}*` +
+    incidentsLine +
+    attackersLine +
+    sampleLine +
     penaltyLine
   );
 }
@@ -397,7 +554,11 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
   const checksSection = buildChecksSection(mergedChecks);
   const volumeAuthSection = buildVolumeAuthenticitySection(volumeAuthenticity);
   const bundleSection = buildBundleSection(bundles);
-  const bcvsSection = buildBcvsSection(riskModifiers && riskModifiers.bcvs);
+  // Risk modifiers (F1–F4). Each renderer suppresses its block when the
+  // service is disabled or has nothing meaningful to show.
+  const bcvsSection  = buildBcvsSection(riskModifiers && riskModifiers.bcvs);
+  const ceberSection = buildCeberSection(riskModifiers && riskModifiers.ceber);
+  const msisSection  = buildMsisSection(riskModifiers && riskModifiers.msis);
 
   return (
     `🚀 *New Solana Token Detected*\n\n` +
@@ -414,6 +575,8 @@ function buildMessage(pair, rugScore = null, checks = null, rugLabel = null, bun
     volumeAuthSection +
     bundleSection +
     bcvsSection +
+    ceberSection +
+    msisSection +
     `\n\n🔗 [View on DexScreener](${dexUrl})`
   );
 }
@@ -472,4 +635,11 @@ async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, 
   }
 }
 
-module.exports = { sendAlert, buildMessage };
+module.exports = {
+  sendAlert,
+  buildMessage,
+  // Exported for unit tests — each modifier renderer is independently testable.
+  buildBcvsSection,
+  buildCeberSection,
+  buildMsisSection,
+};
