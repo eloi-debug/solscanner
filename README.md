@@ -361,6 +361,12 @@ DexScreener  ─▶ solscanner ─POST /api/scan/bundles─▶ rugscan
 
 ## Deploy (VM)
 
+> **Setting up a brand-new VM?** See [`GCP_VM_HOSTING.md`](./GCP_VM_HOSTING.md)
+> for a complete A-to-Z guide: VM sizing, Node 20 install, cross-repo
+> wiring with rugscan + scanners/digest, systemd unit, backups, and
+> migration steps. The section below is the short-form day-to-day deploy
+> recipe for the existing VM.
+
 Production lives on the GCP VM `solana-scanner` as user `agencyboldsights`.
 
 ```bash
