@@ -722,8 +722,36 @@ async function sendAlert(pair, rugScore = null, checks = null, rugLabel = null, 
   }
 }
 
+/**
+ * F12: send a plain-text operational warning (e.g. empty-feed alarm) to the
+ * ops chat. Falls back to the main alert chat if TELEGRAM_OPS_CHAT_ID is unset.
+ * Never throws — ops alerts must never take down the scanner.
+ *
+ * @param {string} message
+ */
+async function sendOpsAlert(message) {
+  const opsChat = process.env.TELEGRAM_OPS_CHAT_ID || CHAT_ID;
+  if (!BOT_TOKEN || !opsChat) {
+    console.warn('[Telegram] ⚠️  BOT_TOKEN or ops CHAT_ID not set — ops alert skipped.');
+    return;
+  }
+  try {
+    await axios.post(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+      chat_id: opsChat,
+      text:    `⚙️ *solscanner ops* — ${message}`,
+      parse_mode: 'Markdown',
+      disable_web_page_preview: true,
+    });
+    console.log(`[Telegram] ✅ Ops alert sent — ${message}`);
+  } catch (err) {
+    const desc = err.response?.data?.description ?? err.message;
+    console.error(`[Telegram] ❌ Failed to send ops alert: ${desc}`);
+  }
+}
+
 module.exports = {
   sendAlert,
+  sendOpsAlert,
   buildMessage,
   // Exported for unit tests — each modifier renderer is independently testable.
   buildBcvsSection,
