@@ -108,11 +108,18 @@ runSafeScan() in scanner.js
 
 Key behaviour:
 
-- **One alert per `pairAddress`, forever.** The dedupe set is persisted to
-  `.alerted-pairs.json`. Delete that file to "forget" everything.
-- **rugscan unreachable ≠ alert.** If the rugscan call fails, the pair is
-  treated as unsafe and is *not* alerted. That keeps low-signal noise out of
-  Telegram.
+- **One alert per `pairAddress`, within the dedup window.** The dedupe set is
+  persisted to `.alerted-pairs.json` and pruned after `DEDUP_WINDOW_HOURS`
+  (default 24 h, never below `MAX_PAIR_AGE_MINUTES`). A pair older than the
+  freshness window can never re-enter the new-pair filter, so it's safe to
+  drop from dedup memory. Delete the file to "forget" everything.
+- **rugscan unreachable ≠ alert, but ≠ blacklist either.** If the rugscan call
+  fails *definitively* (a real score below `SAFE_SCORE_THRESHOLD`, or a
+  `Danger` label), the pair is marked unsafe and never re-checked. If the call
+  fails *transiently* (unreachable / timeout / empty response — no score at
+  all), the pair is **not** blacklisted and stays eligible for re-scan on the
+  next tick while it is still fresh (F4). This keeps low-signal noise out of
+  Telegram without silently dropping genuinely-safe early tokens.
 - **digestRecorder is best-effort.** If `DIGEST_RECORDER_PATH` is unset, the
   bridge prints one log line on boot and stays a no-op. The main alert flow
   is unaffected.
@@ -128,11 +135,17 @@ Live in `.env` (gitignored). Copy `.env.example` to start.
 | `TELEGRAM_BOT_TOKEN` **req** | —                            | Bot token for alerts                                                    |
 | `TELEGRAM_CHAT_ID` **req**   | —                            | Destination chat ID (negative for groups, e.g. `-1001234567890`)        |
 | `RUGSCAN_URL`             | `http://localhost:8000`         | rugscan FastAPI base URL. **In production set this to `:8001`.**        |
-| `POLL_INTERVAL_SECONDS`   | `60`                            | Time between DexScreener polls                                          |
+| `RUGSCAN_TIMEOUT_MS`      | `20000`                         | Per-scan rugscan timeout. A token un-scannable after this is treated as a **transient** failure (retried next tick), not blacklisted (F3/F4). |
+| `SAFE_SCORE_THRESHOLD`    | `50`                            | Min rugscan score (0–100 scale) to count as "safe". A `Danger` label always fails (F11). |
+| `POLL_INTERVAL_SECONDS`   | `60`                            | Time between DexScreener polls (seconds — there is **no** `POLL_INTERVAL_MS`) |
 | `MAX_PAIR_AGE_MINUTES`    | `30`                            | Pair must be younger than this                                          |
 | `MIN_LIQUIDITY_USD`       | `5000`                          | Pair liquidity floor in USD                                             |
 | `MIN_VOLUME_5M`           | `500`                           | 5-minute volume floor in USD                                            |
 | `MIN_TX_COUNT_5M`         | `10`                            | 5-minute (buys + sells) floor                                           |
+| `DEDUP_WINDOW_HOURS`      | `24`                            | Dedup retention window; entries pruned after this (never below `MAX_PAIR_AGE_MINUTES`) (F10) |
+| `PUMP_WS_ENABLED`         | `false`                         | B3 — push-based Pump.fun discovery via PumpPortal WS (`wss://pumpportal.fun/api/data`, free). DexScreener poll stays on as backfill. |
+| `TELEGRAM_OPS_CHAT_ID`    | _(falls back to `TELEGRAM_CHAT_ID`)_ | Chat for ops/heartbeat warnings (empty-feed alarm)                |
+| `EMPTY_FEED_ALARM_TICKS`  | `5`                             | F12 — consecutive zero-candidate ticks (all sources) before one edge-triggered ops warning |
 | `DIGEST_RECORDER_PATH`    | _(unset)_                       | Path to `scanners/digest/src/recorder` to enable digest logging. On the VM: `/home/agencyboldsights/scanners/digest/src/recorder` |
 | `CMSS_ENABLED`            | `false`                         | F3 Copycat Mint Similarity Score — when `true`, filters out tokens whose name/symbol mimics a trending Solana token (DexScreener boosts) or one we recently alerted. **Pre-alert filter**: copycats never reach Telegram. |
 | `CMSS_LEV_MAX`            | `2`                             | Max Levenshtein distance to flag as copycat                             |
