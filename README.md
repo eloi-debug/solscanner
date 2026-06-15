@@ -143,7 +143,9 @@ Live in `.env` (gitignored). Copy `.env.example` to start.
 | `MIN_VOLUME_5M`           | `500`                           | 5-minute volume floor in USD                                            |
 | `MIN_TX_COUNT_5M`         | `10`                            | 5-minute (buys + sells) floor                                           |
 | `DEDUP_WINDOW_HOURS`      | `24`                            | Dedup retention window; entries pruned after this (never below `MAX_PAIR_AGE_MINUTES`) (F10) |
-| `PUMP_WS_ENABLED`         | `false`                         | B3 — push-based Pump.fun discovery via PumpPortal WS (`wss://pumpportal.fun/api/data`, free). DexScreener poll stays on as backfill. |
+| `PUMP_WS_ENABLED`         | `false`                         | B3 — push-based Pump.fun discovery via PumpPortal WS (`wss://pumpportal.fun/api/data`, free). DexScreener poll stays on as backfill. **High-rate firehose** (a new-token event per Pump.fun mint, dozens/sec) gated by the bounded queue below — keep off unless the limiter is tuned. |
+| `PUMP_WS_MAX_CONCURRENCY` | `2`                             | B3 — max concurrent scans dispatched from the WS feed (concurrency cap on the bounded queue). |
+| `PUMP_WS_QUEUE_MAX`       | `50`                            | B3 — max pending WS events buffered; the **oldest** excess are dropped when full (backpressure) so the listener can never outrun rugscan/DexScreener. |
 | `TELEGRAM_OPS_CHAT_ID`    | _(falls back to `TELEGRAM_CHAT_ID`)_ | Chat for ops/heartbeat warnings (empty-feed alarm)                |
 | `EMPTY_FEED_ALARM_TICKS`  | `5`                             | F12 — consecutive zero-candidate ticks (all sources) before one edge-triggered ops warning |
 | `DIGEST_RECORDER_PATH`    | _(unset)_                       | Path to `scanners/digest/src/recorder` to enable digest logging. On the VM: `/home/agencyboldsights/scanners/digest/src/recorder` |

@@ -79,6 +79,7 @@ async function main() {
   console.log(`[Config] Known pairs (DB): ${size()}`);
   console.log(`[Config] CMSS enabled:     ${String(process.env.CMSS_ENABLED || 'false').toLowerCase() === 'true'}`);
   console.log(`[Config] PumpPortal WS:    ${String(process.env.PUMP_WS_ENABLED || 'false').toLowerCase() === 'true'}`);
+  console.log(`[Config] PumpWS limiter:   max concurrency ${pumpListener._config.MAX_CONCURRENCY}, queue cap ${pumpListener._config.QUEUE_MAX}`);
   console.log('═══════════════════════════════════════════\n');
 
   // B3: start the PumpPortal WS listener (no-op when PUMP_WS_ENABLED=false).
