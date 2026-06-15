@@ -25,6 +25,13 @@ const TELEGRAM_DELAY_MS = 600;
 
 // ─── Rugscan backend ─────────────────────────────────────────────────────────
 const RUGSCAN_URL = process.env.RUGSCAN_URL || 'http://localhost:8000';
+// F3: scan timeout cut from 90s to 20s. A token still un-scannable after 20s
+// is not a profitable early entry; a longer ceiling just lets one hung mint
+// freeze the whole tick. Env-configurable for ops tuning.
+const RUGSCAN_TIMEOUT_MS = parseInt(process.env.RUGSCAN_TIMEOUT_MS, 10) || 20_000;
+// F11: the safe-score cut, pinned to rugscan's 0–100 scale. Default 50
+// preserves prior hard-coded behaviour; env-configurable for tuning.
+const SAFE_SCORE_THRESHOLD = parseFloat(process.env.SAFE_SCORE_THRESHOLD) || 50;
 
 /**
  * Calls the local rugscan Python backend to score a token.
@@ -44,19 +51,30 @@ async function checkRug(tokenAddress) {
     const res = await axios.post(
       `${RUGSCAN_URL}/api/scan/bundles`,
       { mint_address: tokenAddress },
-      { timeout: 90_000 }
+      { timeout: RUGSCAN_TIMEOUT_MS }
     );
 
     const risk = res.data?.risk ?? res.data;
     if (!risk) {
       console.warn(`[RugScan] Empty response for ${tokenAddress}`);
-      return { safe: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null, volumeAuthenticity: null, riskModifiers: {} };
+      return { safe: false, definitive: false, score: null, label: null, flags: ['rugscan returned empty response'], checks: [], bundles: null, volumeAuthenticity: null, riskModifiers: {} };
     }
 
     const score  = risk.score  ?? null;   // 0–100
     const label  = risk.label  ?? null;   // 'Good' | 'Warning' | 'Danger'
     const checks = risk.checks ?? [];     // full check objects
     const bundles = res.data?.bundles ?? null;
+    // X1: warn when a successful response is missing keys we expect, so
+    // silent rugscan contract drift (e.g. bundles moved under risk) is visible
+    // in the logs rather than rendering a degraded alert that looks normal.
+    for (const key of ['bundles', 'volume_authenticity']) {
+      if (!(key in res.data)) {
+        console.warn(`[RugScan] ⚠️  response for ${tokenAddress.slice(0, 8)}… missing expected key "${key}" — possible contract drift`);
+      }
+    }
+    if (!('risk_modifiers' in res.data) && !('risk_modifiers' in risk)) {
+      console.warn(`[RugScan] ⚠️  response for ${tokenAddress.slice(0, 8)}… missing expected key "risk_modifiers" — possible contract drift`);
+    }
     // F3 PR-A: 0–100 wash-trade score + per-sub-score breakdown.
     // null when rugscan is older or volume_authenticity could not be computed.
     const volumeAuthenticity = res.data?.volume_authenticity ?? null;
@@ -71,8 +89,14 @@ async function checkRug(tokenAddress) {
       .filter((c) => c.status === 'fail')
       .map((c) => c.label);
 
-    // 'Danger' = score < 50 in rugscan logic
-    const safe = label !== 'Danger' && score !== null && score >= 50;
+    // A "safe" verdict requires a real score at/above the configurable
+    // threshold AND a non-Danger label (F11). When score is null the response
+    // had no usable risk payload — treat as transient (don't blacklist).
+    const safe = label !== 'Danger' && score !== null && score >= SAFE_SCORE_THRESHOLD;
+    // F4: a definitive verdict means rugscan actually scored the token
+    // (real score present). Without a score the result is transient/unknown
+    // and the pair must stay eligible for re-scan on the next tick.
+    const definitive = score !== null;
 
     const lpCheck = checks.find((c) => c.id === 'lp_burn');
     const lpSummary = lpCheck?.burned_pct != null
@@ -86,11 +110,13 @@ async function checkRug(tokenAddress) {
       (lpSummary     ? ` | ${lpSummary}` : '')
     );
 
-    return { safe, score, label, flags, checks, bundles, volumeAuthenticity, riskModifiers };
+    return { safe, definitive, score, label, flags, checks, bundles, volumeAuthenticity, riskModifiers };
 
   } catch (err) {
+    // Timeout / network error / 5xx — transient. The pair is NOT blacklisted
+    // (definitive:false) so it is retried next tick while still fresh (F4).
     console.warn(`[RugScan] ❌ Could not reach rugscan for ${tokenAddress}: ${err.message}`);
-    return { safe: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null, volumeAuthenticity: null, riskModifiers: {} };
+    return { safe: false, definitive: false, score: null, label: null, flags: ['rugscan unreachable'], checks: [], bundles: null, volumeAuthenticity: null, riskModifiers: {} };
   }
 }
 
@@ -118,11 +144,114 @@ async function fetchPairsForToken(tokenAddress) {
   }
 }
 
+/**
+ * F1: fetch pairs for many token addresses in batched GETs. DexScreener's
+ * `latest/dex/tokens/{addrs}` accepts up to 30 comma-separated addresses
+ * (the CMSS path already relies on this). Returns a flat array of pair
+ * objects across all requested tokens; callers group by baseToken.address.
+ * One REQUEST_DELAY_MS sleep per chunk (not per token) replaces the old
+ * per-profile sleep that scaled latency with feed size.
+ *
+ * @param {string[]} addrs
+ * @returns {Promise<object[]>}
+ */
+async function fetchPairsForTokens(addrs) {
+  const out = [];
+  const chunks = chunkArray(addrs, 30);
+  for (let i = 0; i < chunks.length; i++) {
+    if (i > 0) await sleep(REQUEST_DELAY_MS);
+    const chunk = chunks[i];
+    try {
+      const res = await axios.get(`${PAIRS_URL}/${chunk.join(',')}`, { timeout: 12_000 });
+      const pairs = res.data?.pairs ?? [];
+      if (Array.isArray(pairs)) out.push(...pairs);
+    } catch (err) {
+      const status = err.response?.status ?? 'ERR';
+      console.warn(`[Scanner] (${status}) Could not fetch pairs for chunk of ${chunk.length}: ${err.message}`);
+    }
+  }
+  return out;
+}
+
 // ─── Utility ───────────────────────────────────────────────────────────────
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function chunkArray(arr, size) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+// ─── Per-pair processing (shared by DexScreener poll + PumpPortal WS) ─────────
+
+/**
+ * Run the full filter → rugscan → alert pipeline for a single pair.
+ * Shared between the DexScreener poll loop and the PumpPortal WS feed so both
+ * sources go through the same dedup, filters, and alert path.
+ *
+ * F13: callers wrap this so one bad pair can't abort an entire tick. This
+ * function is itself defensive but the per-pair try/catch is the backstop.
+ *
+ * @returns {Promise<'alerted'|'seen'|'filtered'|'rug'|'skip'>}
+ */
+async function processPair(pair) {
+  const pairAddress = pair?.pairAddress;
+  if (!pairAddress) return 'skip';
+  if (hasAlerted(pairAddress)) return 'seen';
+
+  // applyFilters is async (CMSS does an HTTP call on cache-miss).
+  // Returns { passed, cmss } so the CMSS result can be rendered on the alert.
+  const filterResult = await applyFilters(pair);
+  if (!filterResult.passed) return 'filtered';
+
+  const tokenAddress = pair.baseToken?.address;
+  const rug = await checkRug(tokenAddress);
+
+  if (!rug.safe) {
+    console.log(
+      `[Scanner] 🚩 RugCheck failed — ${pair.baseToken?.symbol ?? tokenAddress}` +
+      (rug.flags.length ? ` [${rug.flags.join(', ')}]` : '')
+    );
+    // F4: only blacklist on a definitive unsafe verdict (real score present).
+    // Transient failures (unreachable / timeout / empty response) leave the
+    // pair eligible for re-scan next tick while it is still fresh.
+    if (rug.definitive) markAlerted(pairAddress);
+    return 'rug';
+  }
+
+  // Log to digest DB (best-effort; never blocks alert send).
+  const honeypotCheck = (rug.checks || []).find((c) => c.id === 'honeypot');
+  recordAlert({
+    pair, score: rug.score, label: rug.label,
+    bundles: rug.bundles, volumeAuthenticity: rug.volumeAuthenticity,
+    honeypotStatus: honeypotCheck ? honeypotCheck.status : null,
+  });
+
+  // Pass score, full checks array, label, and any risk-modifier payloads
+  // (e.g. BCVS) to the alert. riskModifiers may be empty — telegram.js
+  // only renders modifier lines for keys that are present and enabled.
+  await sendAlert(
+    pair, rug.score, rug.checks, rug.label,
+    rug.bundles, rug.volumeAuthenticity, rug.riskModifiers,
+    filterResult.cmss,
+  );
+  markAlerted(pairAddress);
+  recordAlertName({
+    name:   pair.baseToken?.name,
+    symbol: pair.baseToken?.symbol,
+    alerted_at: Date.now(),
+  });
+  return 'alerted';
+}
+
 // ─── Main scan ───────────────────────────────────────────────────────────────
 
+/**
+ * One DexScreener poll tick.
+ * @returns {Promise<{alerts: number, candidates: number}>}
+ *   candidates = number of Solana profiles seen this tick (feeds the F12
+ *   empty-feed alarm — zero means the discovery source produced nothing).
+ */
 async function scan() {
   console.log(`\n[Scanner] 🔍 Scan started — ${new Date().toISOString()}`);
 
@@ -136,63 +265,25 @@ async function scan() {
   let skippedFilter = 0;
   let skippedRug    = 0;
 
-  for (const profile of solanaProfiles) {
-    const tokenAddress = profile.tokenAddress;
-    if (!tokenAddress) continue;
+  // F1: one (or few) batched GET(s) for all profile addresses instead of N
+  // serial GETs with a 350ms sleep each. Group returned pairs by base token.
+  const addrs = solanaProfiles.map((p) => p.tokenAddress).filter(Boolean);
+  const allPairs = await fetchPairsForTokens(addrs);
 
-    await sleep(REQUEST_DELAY_MS);
-    const pairs = await fetchPairsForToken(tokenAddress);
-
-    for (const pair of pairs) {
-      const pairAddress = pair.pairAddress;
-      if (!pairAddress) continue;
-
-      if (hasAlerted(pairAddress)) { skippedSeen++; continue; }
-      // applyFilters is async (F3 CMSS does an HTTP call on cache-miss).
-      // Returns { passed, cmss } so the CMSS result can be rendered on the alert.
-      const filterResult = await applyFilters(pair);
-      if (!filterResult.passed) { skippedFilter++; continue; }
-
-      const rug = await checkRug(tokenAddress);
-
-      if (!rug.safe) {
-        console.log(
-          `[Scanner] 🚩 RugCheck failed — ${pair.baseToken?.symbol ?? tokenAddress}` +
-          (rug.flags.length ? ` [${rug.flags.join(', ')}]` : '')
-        );
-        markAlerted(pairAddress);
-        skippedRug++;
-        continue;
-      }
-
-      // Log to digest DB (best-effort; never blocks alert send).
-      const honeypotCheck = (rug.checks || []).find((c) => c.id === 'honeypot');
-      recordAlert({
-        pair, score: rug.score, label: rug.label,
-        bundles: rug.bundles, volumeAuthenticity: rug.volumeAuthenticity,
-        honeypotStatus: honeypotCheck ? honeypotCheck.status : null,
-      });
-
-      // Pass score, full checks array, label, and any risk-modifier payloads
-      // (e.g. BCVS) to the alert. riskModifiers may be empty — telegram.js
-      // only renders modifier lines for keys that are present and enabled.
-      // The CMSS result is threaded so telegram.js can render a visible
-      // "🪞 Copycat Check: PASS" line, confirming the filter ran.
-      await sendAlert(
-        pair, rug.score, rug.checks, rug.label,
-        rug.bundles, rug.volumeAuthenticity, rug.riskModifiers,
-        filterResult.cmss,
-      );
-      markAlerted(pairAddress);
-      // F3 CMSS: remember name/symbol so future copycats can be detected.
-      recordAlertName({
-        name:   pair.baseToken?.name,
-        symbol: pair.baseToken?.symbol,
-        alerted_at: Date.now(),
-      });
-      alertCount++;
-
-      await sleep(TELEGRAM_DELAY_MS);
+  for (const pair of allPairs) {
+    // F13: isolate each pair so one throw can't abort the rest of the tick.
+    try {
+      const result = await processPair(pair);
+      if (result === 'alerted') {
+        alertCount++;
+        // Throttle only after an actual send (F9-adjacent): non-alerting
+        // pairs no longer pay the Telegram delay.
+        await sleep(TELEGRAM_DELAY_MS);
+      } else if (result === 'seen')     { skippedSeen++; }
+      else if (result === 'filtered')   { skippedFilter++; }
+      else if (result === 'rug')        { skippedRug++; }
+    } catch (e) {
+      console.warn(`[Scanner] pair ${pair?.pairAddress ?? '?'} errored: ${e.message}`);
     }
   }
 
@@ -201,6 +292,8 @@ async function scan() {
     `alerts: ${alertCount} | filtered out: ${skippedFilter} | ` +
     `rug flagged: ${skippedRug} | already seen: ${skippedSeen}`
   );
+
+  return { alerts: alertCount, candidates: solanaProfiles.length };
 }
 
-module.exports = { scan, checkRug };
+module.exports = { scan, checkRug, processPair };

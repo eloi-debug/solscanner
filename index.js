@@ -8,9 +8,11 @@
 
 require('dotenv').config();
 
-const { scan }  = require('./scanner');
-const { load, size } = require('./storage');
+const { scan, processPair } = require('./scanner');
+const { load, size, flush } = require('./storage');
 const { load: loadHistory } = require('./alertHistory');
+const { sendOpsAlert } = require('./telegram');
+const pumpListener = require('./pumpListener');
 const {
   MIN_LIQUIDITY_USD,
   MIN_VOLUME_5M,
@@ -19,6 +21,17 @@ const {
 } = require('./filters');
 
 const POLL_INTERVAL_SECONDS = parseInt(process.env.POLL_INTERVAL_SECONDS, 10) || 60;
+// F12: number of consecutive empty ticks (no candidates from ANY source)
+// before sending one edge-triggered ops warning.
+const EMPTY_FEED_TICKS = parseInt(process.env.EMPTY_FEED_ALARM_TICKS, 10) || 5;
+
+// F12 state: consecutive empty ticks + edge-trigger latch so the alarm fires
+// once on the way into a stall (and once on recovery), not every tick.
+let _emptyTicks = 0;
+let _emptyAlarmActive = false;
+// Candidates seen via the PumpPortal WS since the last tick — counts the WS as
+// a live discovery source so a working WS suppresses the empty-feed alarm.
+let _wsCandidatesSinceTick = 0;
 
 // ─── Validation ───────────────────────────────────────────────────────────────
 
@@ -65,21 +78,78 @@ async function main() {
   console.log(`[Config] Min 5m tx count:  ${MIN_TX_COUNT_5M}`);
   console.log(`[Config] Known pairs (DB): ${size()}`);
   console.log(`[Config] CMSS enabled:     ${String(process.env.CMSS_ENABLED || 'false').toLowerCase() === 'true'}`);
+  console.log(`[Config] PumpPortal WS:    ${String(process.env.PUMP_WS_ENABLED || 'false').toLowerCase() === 'true'}`);
   console.log('═══════════════════════════════════════════\n');
 
-  // Run first scan immediately, then on interval.
-  await runSafeScan();
+  // B3: start the PumpPortal WS listener (no-op when PUMP_WS_ENABLED=false).
+  // It feeds the same filter→rugscan→alert→dedup path as the poll loop.
+  pumpListener.start({
+    onPair: async (pair) => {
+      try { await processPair(pair); }
+      catch (err) { console.warn(`[PumpWS] processPair errored: ${err.message}`); }
+    },
+    onCandidate: () => { _wsCandidatesSinceTick++; },
+  });
 
-  setInterval(runSafeScan, POLL_INTERVAL_SECONDS * 1000);
+  // F2: self-rescheduling loop — the next tick is only armed after the current
+  // scan resolves, so scans can never overlap (no shared-state corruption,
+  // no duplicate rugscan POSTs). Effective cadence becomes
+  // interval + scan_duration, which is the correct trade-off.
+  loop();
+}
+
+async function loop() {
+  await runSafeScan();
+  const t = setTimeout(loop, POLL_INTERVAL_SECONDS * 1000);
+  if (typeof t.unref === 'function') t.unref();
 }
 
 async function runSafeScan() {
   try {
-    await scan();
+    const result = await scan();
+    checkEmptyFeed(result);
   } catch (err) {
     // Surface unexpected errors without crashing the process.
     console.error('[Main] ❌ Unhandled error in scan cycle:', err.message);
   }
+}
+
+/**
+ * F12: edge-triggered empty-feed alarm. If neither discovery source (the
+ * DexScreener poll nor the PumpPortal WS) produced any candidates for
+ * EMPTY_FEED_TICKS consecutive ticks, send ONE ops warning. Recovery sends
+ * one "feed recovered" note. Avoids both silent outages and alarm spam.
+ */
+function checkEmptyFeed(result) {
+  const candidates = (result?.candidates ?? 0) + _wsCandidatesSinceTick;
+  _wsCandidatesSinceTick = 0;
+
+  if (candidates > 0) {
+    if (_emptyAlarmActive) {
+      _emptyAlarmActive = false;
+      sendOpsAlert(`feed recovered — ${candidates} candidate(s) seen this tick.`).catch(() => {});
+    }
+    _emptyTicks = 0;
+    return;
+  }
+
+  _emptyTicks++;
+  if (_emptyTicks >= EMPTY_FEED_TICKS && !_emptyAlarmActive) {
+    _emptyAlarmActive = true;
+    sendOpsAlert(
+      `no candidates from any source for ${_emptyTicks} consecutive ticks ` +
+      `(~${Math.round((_emptyTicks * POLL_INTERVAL_SECONDS) / 60)} min). ` +
+      `Possible DexScreener outage/429 or WS down — scanner is alive but seeing nothing.`
+    ).catch(() => {});
+  }
+}
+
+// Flush the debounced dedup set on shutdown so no in-flight write is lost.
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  process.on(sig, () => {
+    try { flush(); } catch { /* ignore */ }
+    process.exit(0);
+  });
 }
 
 main().catch((err) => {

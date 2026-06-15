@@ -102,13 +102,14 @@ TELEGRAM_CHAT_ID=<your_chat_id>
 
 # rugscan integration (required — alerts are suppressed otherwise)
 RUGSCAN_URL=http://127.0.0.1:8000
-RUGSCAN_TIMEOUT_MS=8000
+RUGSCAN_TIMEOUT_MS=20000           # per-scan timeout; transient failures are
+                                   # retried next tick, never blacklisted
 
 # Helius (for CMSS and other deep enrichment)
 HELIUS_API_KEY=<your_key>
 
 # Scanning behavior
-POLL_INTERVAL_MS=60000             # 60s — don't drop below 30s without
+POLL_INTERVAL_SECONDS=60           # seconds — don't drop below 30s without
                                    # proving you won't trip a 429
 MIN_LIQUIDITY_USD=10000
 MIN_VOLUME_5M_USD=2000
@@ -211,8 +212,11 @@ sudo systemctl status solscanner.service --no-pager
 ```
 
 The `After=rugscan.service` ensures rugscan boots first when the whole VM
-restarts. solscanner has its own retry/backoff if rugscan is briefly down,
-but this avoids a flood of warnings during the first 5 s of system boot.
+restarts. solscanner does **not** retry within a tick — a rugscan call that
+times out or is unreachable is treated as a *transient* failure: the token is
+left un-blacklisted and re-scanned on the next poll tick (F4). Ordering the
+units this way just avoids a flood of "rugscan unreachable" warnings during
+the first few seconds of system boot.
 
 ---
 
@@ -406,7 +410,7 @@ sudo systemctl restart solscanner
 
 ### DexScreener 429s in the logs
 
-You polled too fast. Bump `POLL_INTERVAL_MS` to 90000 (90 s) and restart.
+You polled too fast. Bump `POLL_INTERVAL_SECONDS` to `90` (90 s) and restart.
 The default 60 s is already conservative; below 30 s is asking for trouble.
 
 ### Solana alert count in digest DB stays at 0
