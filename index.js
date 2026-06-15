@@ -101,8 +101,14 @@ async function main() {
 
 async function loop() {
   await runSafeScan();
-  const t = setTimeout(loop, POLL_INTERVAL_SECONDS * 1000);
-  if (typeof t.unref === 'function') t.unref();
+  // F10 durability: persist the dedup set between ticks so an alerted pair is
+  // never lost on an unclean exit (the debounced write may not have fired yet).
+  try { flush(); } catch { /* never throw from the loop */ }
+  // The poll timer is the ONLY handle keeping the event loop alive when
+  // PUMP_WS_ENABLED=false. It MUST stay referenced — an unref'd timer let Node
+  // exit cleanly after the first scan, which under systemd Restart=always
+  // produced a restart loop that re-sent the same alert every few seconds.
+  setTimeout(loop, POLL_INTERVAL_SECONDS * 1000);
 }
 
 async function runSafeScan() {
@@ -153,7 +159,33 @@ for (const sig of ['SIGINT', 'SIGTERM']) {
   });
 }
 
-main().catch((err) => {
-  console.error('[Main] Fatal startup error:', err);
+// Durability against ANY exit, not just signals: an 'exit' handler can only run
+// synchronous code, and flush() uses writeFileSync, so this persists the dedup
+// set even on a stray exit-0 or process.exit() that bypasses the signal paths.
+process.on('exit', () => {
+  try { flush(); } catch { /* ignore */ }
+});
+
+// Defense in depth: a stray rejection/exception must degrade safely with the
+// dedup set intact rather than silently exiting and re-alerting on restart.
+process.on('unhandledRejection', (reason) => {
+  console.error('[Main] ❌ Unhandled promise rejection:', reason);
+  try { flush(); } catch { /* ignore */ }
   process.exit(1);
 });
+process.on('uncaughtException', (err) => {
+  console.error('[Main] ❌ Uncaught exception:', err);
+  try { flush(); } catch { /* ignore */ }
+  process.exit(1);
+});
+
+// Only auto-start when run directly (`node index.js`). When required by a test
+// the loop/handlers are exercised explicitly without booting the poller.
+if (require.main === module) {
+  main().catch((err) => {
+    console.error('[Main] Fatal startup error:', err);
+    process.exit(1);
+  });
+}
+
+module.exports = { loop, runSafeScan, main };
